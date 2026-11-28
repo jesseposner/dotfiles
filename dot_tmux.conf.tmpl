@@ -1,3 +1,7 @@
+{{- $py := "/usr/bin/python3" -}}
+{{- if eq .chezmoi.os "darwin" -}}
+{{- $py = "/opt/homebrew/bin/python3" -}}
+{{- end -}}
 # Prefix: C-a
 unbind C-b
 set -g prefix C-a
@@ -5,7 +9,11 @@ bind C-a send-prefix
 
 # Terminal
 set -g default-terminal "tmux-256color"
-set -as terminal-overrides ",alacritty:RGB,ghostty:RGB"
+set -as terminal-overrides ",alacritty:RGB,ghostty:RGB,xterm-ghostty:RGB"
+
+# Clipboard over SSH (OSC 52 -> local Ghostty clipboard)
+set -g set-clipboard on
+set -g allow-passthrough on
 
 # General
 set -g mode-keys vi
@@ -20,7 +28,7 @@ bind -T copy-mode-vi v send-keys -X begin-selection
 set -g pane-border-status top
 set -g pane-border-format "#{pane_title}"
 
-# OneDark theme (verbatim from odedlaz/tmux-onedark-theme)
+# OneDark theme (verbatim from odedlaz/tmux-onedark-theme; blue accent on Linux, green on macOS)
 set -g @onedark_time_format "%I:%M %p"
 set -g @onedark_date_format "%D"
 run-shell '~/.config/tmux/onedark-theme.tmux'
@@ -36,10 +44,12 @@ set -g @continuum-restore 'on'
 # Claude Code + Codex session persistence (layered on resurrect/continuum).
 # Snapshot every agent pane's exact session id in lockstep with each resurrect
 # save, then re-resume it after continuum rebuilds the layout on boot.
-set -g @resurrect-hook-post-save-all    '/opt/homebrew/bin/python3 /Users/jesse/.config/tmux/claude-sessions.py snapshot >> /Users/jesse/.config/tmux/claude-sessions/hook.log 2>&1'
-set -g @resurrect-hook-post-restore-all '/opt/homebrew/bin/python3 /Users/jesse/.config/tmux/claude-sessions.py restore >> /Users/jesse/.config/tmux/claude-sessions/hook.log 2>&1'
+set -g @resurrect-hook-post-save-all    '{{ $py }} {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions.py snapshot >> {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions/hook.log 2>&1'
+set -g @resurrect-hook-post-restore-all '{{ $py }} {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions.py restore >> {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions/hook.log 2>&1'
 # Save the full resurrect layout; the post-save hook snapshots agent sessions.
 bind S run-shell '~/.tmux/plugins/tmux-resurrect/scripts/save.sh'
 
+# Mouse support: wheel scroll enters copy-mode (needed for omp transcript history)
+set -g mouse on
 # Initialize TPM (keep at the very bottom)
 run '~/.tmux/plugins/tpm/tpm'

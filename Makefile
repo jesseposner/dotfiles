@@ -37,8 +37,22 @@ nvim:
 mdpdf:
 	cd ~/.local/share/mdpdf && npm install
 
-# Everything for a fresh machine
+# Everything for a fresh macOS machine
 all: brew font terminal tpm rust shell nvim mdpdf
 	@echo "Done. Open Ghostty and run: tmux, then prefix+I to install tmux plugins."
 
-.PHONY: brew font terminal tpm rust shell nvim mdpdf all
+# Core tools for Ubuntu/Debian Linux (e.g., EC2 gc-dev)
+linux-apt:
+	sudo apt-get update
+	sudo apt-get install -y --no-install-recommends \
+		fish neovim tmux fzf ripgrep jq zoxide lsof curl git git-lfs gh \
+		build-essential pkg-config libssl-dev cmake unzip ca-certificates
+
+linux-shell:
+	grep -qxF /usr/bin/fish /etc/shells || echo /usr/bin/fish | sudo tee -a /etc/shells
+	sudo chsh -s /usr/bin/fish "$$USER"
+
+linux: linux-apt tpm linux-shell nvim
+	@echo "Done. Run prefix+I inside tmux or ~/.tmux/plugins/tpm/bin/install_plugins."
+
+.PHONY: brew font terminal tpm rust shell nvim mdpdf all linux-apt linux-shell linux

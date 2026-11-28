@@ -1,7 +1,11 @@
 [user]
 	email = {{ .email | quote }}
 	name = {{ .name | quote }}
+{{- if eq .chezmoi.os "darwin" }}
 	signingkey = {{ .signingkey | quote }}
+{{- else }}
+	signingkey = {{ .chezmoi.homeDir }}/.ssh/gc-dev-github-sign.pub
+{{- end }}
 [core]
 	editor = nvim
 	pager = delta
@@ -18,7 +22,16 @@
 	navigate = true
 	syntax-theme = TwoDark
 	line-numbers = true
+{{- if ne .chezmoi.os "darwin" }}
+[gpg]
+	format = ssh
+{{- end }}
 [commit]
 	gpgsign = true
 [tag]
 	gpgSign = true
+[filter "lfs"]
+	smudge = git-lfs smudge -- %f
+	process = git-lfs filter-process
+	required = true
+	clean = git-lfs clean -- %f

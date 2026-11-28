@@ -1,0 +1,80 @@
+# Suppress greeting
+set -g fish_greeting
+
+# Default editor
+set -gx EDITOR nvim
+
+# GPG signing (for git commits; interactive shells only)
+if status --is-interactive
+    set -gx GPG_TTY (tty)
+end
+
+# vi mode
+fish_vi_key_bindings
+
+# Disable blinking cursor
+set fish_cursor_unknown block
+
+# Homebrew (macOS only)
+if test -x /opt/homebrew/bin/brew
+    eval (/opt/homebrew/bin/brew shellenv)
+end
+
+# PATH
+fish_add_path $HOME/.local/bin
+
+# Volta (if installed)
+if test -d "$HOME/.volta/bin"
+    fish_add_path "$HOME/.volta/bin"
+    set -gx VOLTA_HOME "$HOME/.volta"
+end
+
+# rbenv (if installed)
+if command -q rbenv
+    status --is-interactive; and source (rbenv init -|psub)
+end
+
+# pnpm
+{{- if eq .chezmoi.os "darwin" }}
+set -gx PNPM_HOME "$HOME/Library/pnpm"
+{{- else }}
+set -gx PNPM_HOME "$HOME/.local/share/pnpm"
+{{- end }}
+if test -d "$PNPM_HOME"
+    fish_add_path "$PNPM_HOME"
+end
+
+# grok CLI (if installed)
+if test -d "$HOME/.grok/bin"
+    fish_add_path "$HOME/.grok/bin"
+end
+
+{{- if eq .chezmoi.os "darwin" }}
+# OrbStack (macOS only)
+source ~/.orbstack/shell/init2.fish 2>/dev/null || :
+
+# Attach to remote EC2 gc-dev tmux in a dedicated Ghostty tab (auto-reconnects on SSH drop)
+function gc --description "Attach to remote EC2 gc-dev tmux session"
+    set -l session (test (count $argv) -ge 1; and echo $argv[1]; or echo main)
+    while true
+        ssh gc-dev -t "tmux new -As $session"
+        set -l rc $status
+        # Exit cleanly when detached (0) or explicitly interrupted; reconnect on transport drop (255)
+        if test $rc -ne 255
+            return $rc
+        end
+        echo "gc-dev connection dropped; reconnecting in 2s (Ctrl-C to stop)..."
+        sleep 2
+    end
+end
+{{- end }}
+
+# Zoxide (smart cd)
+if command -q zoxide
+    zoxide init fish | source
+end
+
+# Starship prompt
+if command -q starship
+    starship init fish | source
+end

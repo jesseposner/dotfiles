@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/python3
+#!/usr/bin/env python3
 """
 claude-sessions.py: persist & restore Claude Code and Codex CLI sessions.
 
@@ -43,8 +43,8 @@ import sys
 import time
 from datetime import datetime, timezone
 
-TMUX = shutil.which("tmux") or "/opt/homebrew/bin/tmux"
-LSOF = shutil.which("lsof") or "/usr/sbin/lsof"
+TMUX = shutil.which("tmux") or ("/usr/bin/tmux" if os.path.exists("/usr/bin/tmux") else "/opt/homebrew/bin/tmux")
+LSOF = shutil.which("lsof") or ("/usr/bin/lsof" if os.path.exists("/usr/bin/lsof") else "/usr/sbin/lsof")
 HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get(
     "AGENT_SESSIONS_STATE_DIR",
@@ -172,6 +172,23 @@ def env_session_ids(variable: str) -> dict[str, str]:
     """pid -> UUID for processes whose environment carries `variable`."""
     pattern = re.compile(rf"{re.escape(variable)}=({UUID_RE})")
     out: dict[str, str] = {}
+    if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+        prefix = f"{variable}=".encode()
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/environ", "rb") as fh:
+                    raw = fh.read()
+            except OSError:
+                continue
+            for item in raw.split(b"\0"):
+                if item.startswith(prefix):
+                    val = item[len(prefix):].decode("utf-8", errors="ignore")
+                    if UUID_PATTERN.match(val):
+                        out[entry] = val
+                    break
+        return out
     # BSD ps suppresses the environment when a custom -o format is supplied.
     for line in run(["ps", "eww", "-A"]).splitlines():
         match = pattern.search(line)

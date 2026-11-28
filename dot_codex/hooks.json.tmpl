@@ -1,3 +1,7 @@
+{{- $py := "/usr/bin/python3" -}}
+{{- if eq .chezmoi.os "darwin" -}}
+{{- $py = "/opt/homebrew/bin/python3" -}}
+{{- end -}}
 {
   "hooks": {
     "SessionStart": [
@@ -6,7 +10,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/opt/homebrew/bin/python3 /Users/jesse/.config/tmux/claude-sessions.py codex-hook",
+            "command": "{{ $py }} {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions.py codex-hook",
             "timeout": 5
           }
         ]

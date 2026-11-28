@@ -1,4 +1,5 @@
 export EDITOR=nvim
+export PATH="$HOME/.local/bin:$PATH"
 
 # Starship prompt
-eval "$(starship init zsh)"
+command -v starship >/dev/null && eval "$(starship init zsh)"
