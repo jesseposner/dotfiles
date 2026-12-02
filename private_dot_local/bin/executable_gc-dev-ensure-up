@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Ensure EC2 gc-dev workstation is running and reachable over AWS SSM.
+# Fast path: exits 0 immediately when SSH ControlMaster is already connected.
+set -euo pipefail
+
+INSTANCE_ID="${GC_DEV_INSTANCE_ID:-i-07658094a5c14e106}"
+REGION="${GC_DEV_REGION:-us-east-2}"
+SSH_HOST="${GC_DEV_SSH_HOST:-gc-dev}"
+TIMEOUT_SECS="${GC_DEV_BOOT_TIMEOUT_SECS:-180}"
+
+if ssh -O check "$SSH_HOST" >/dev/null 2>&1; then
+    exit 0
+fi
+
+if ! command -v aws >/dev/null 2>&1; then
+    echo "gc-dev-ensure-up: aws CLI not found on PATH" >&2
+    exit 2
+fi
+
+get_state() {
+    aws ec2 describe-instances \
+        --region "$REGION" \
+        --instance-ids "$INSTANCE_ID" \
+        --query 'Reservations[0].Instances[0].State.Name' \
+        --output text
+}
+
+ssm_ping() {
+    aws ssm describe-instance-information \
+        --region "$REGION" \
+        --filters "Key=InstanceIds,Values=${INSTANCE_ID}" \
+        --query 'InstanceInformationList[0].PingStatus' \
+        --output text 2>/dev/null || echo "None"
+}
+
+state="$(get_state)"
+case "$state" in
+    running)
+        ;;
+    stopping)
+        echo "gc-dev ($INSTANCE_ID) is stopping; waiting before starting..." >&2
+        aws ec2 wait instance-stopped --region "$REGION" --instance-ids "$INSTANCE_ID"
+        echo "Starting gc-dev ($INSTANCE_ID)..." >&2
+        aws ec2 start-instances --region "$REGION" --instance-ids "$INSTANCE_ID" >/dev/null
+        aws ec2 wait instance-running --region "$REGION" --instance-ids "$INSTANCE_ID"
+        ;;
+    stopped)
+        echo "Starting gc-dev ($INSTANCE_ID)..." >&2
+        aws ec2 start-instances --region "$REGION" --instance-ids "$INSTANCE_ID" >/dev/null
+        aws ec2 wait instance-running --region "$REGION" --instance-ids "$INSTANCE_ID"
+        ;;
+    pending)
+        echo "Waiting for gc-dev ($INSTANCE_ID) to finish booting..." >&2
+        aws ec2 wait instance-running --region "$REGION" --instance-ids "$INSTANCE_ID"
+        ;;
+    *)
+        echo "gc-dev-ensure-up: unexpected EC2 state '$state' for $INSTANCE_ID" >&2
+        exit 1
+        ;;
+esac
+
+deadline=$(( $(date +%s) + TIMEOUT_SECS ))
+while true; do
+    ping_status="$(ssm_ping)"
+    if [ "$ping_status" = "Online" ]; then
+        exit 0
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+        echo "gc-dev-ensure-up: timed out waiting for SSM Online (last PingStatus=$ping_status)" >&2
+        exit 1
+    fi
+    sleep 3
+done

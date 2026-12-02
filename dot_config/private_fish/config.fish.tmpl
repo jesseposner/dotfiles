@@ -53,9 +53,12 @@ end
 # OrbStack (macOS only)
 source ~/.orbstack/shell/init2.fish 2>/dev/null || :
 
-# Attach to remote EC2 gc-dev tmux in a dedicated Ghostty tab (auto-reconnects on SSH drop)
+# Attach to remote EC2 gc-dev tmux in a dedicated Ghostty tab (auto-starts EC2 if stopped, auto-reconnects on SSH drop)
 function gc --description "Attach to remote EC2 gc-dev tmux session"
     set -l session (test (count $argv) -ge 1; and echo $argv[1]; or echo main)
+    if command -q gc-dev-ensure-up
+        gc-dev-ensure-up; or return $status
+    end
     while true
         ssh gc-dev -t "tmux new -As $session"
         set -l rc $status
@@ -65,7 +68,34 @@ function gc --description "Attach to remote EC2 gc-dev tmux session"
         end
         echo "gc-dev connection dropped; reconnecting in 2s (Ctrl-C to stop)..."
         sleep 2
+        if command -q gc-dev-ensure-up
+            gc-dev-ensure-up; or return $status
+        end
     end
+end
+
+function gc-status --description "Show EC2 gc-dev power and idle status"
+    set -l state (aws ec2 describe-instances --region us-east-2 --instance-ids i-07658094a5c14e106 --query 'Reservations[0].Instances[0].State.Name' --output text)
+    echo "EC2 state: $state"
+    if test "$state" = running
+        ssh gc-dev "sudo /usr/local/sbin/gc-dev-idle-stop --dry-run"
+    end
+end
+
+function gc-stop --description "Stop EC2 gc-dev workstation"
+    ssh -O exit gc-dev 2>/dev/null || true
+    aws ec2 stop-instances --region us-east-2 --instance-ids i-07658094a5c14e106 --query 'StoppingInstances[0].CurrentState.Name' --output text
+end
+{{- else if eq .chezmoi.os "linux" }}
+function gc-keep-up --description "Disable EC2 gc-dev 45m idle auto-stop until gc-auto-stop is called"
+    mkdir -p ~/.cache
+    touch ~/.cache/gc-dev-keep-up
+    echo "gc-dev idle auto-stop paused (~/.cache/gc-dev-keep-up)"
+end
+
+function gc-auto-stop --description "Re-enable EC2 gc-dev 45m idle auto-stop"
+    rm -f ~/.cache/gc-dev-keep-up
+    echo "gc-dev idle auto-stop re-enabled"
 end
 {{- end }}
 
