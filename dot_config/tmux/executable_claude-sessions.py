@@ -1,33 +1,42 @@
 #!/usr/bin/env python3
 """
-claude-sessions.py: persist & restore Claude Code and Codex CLI sessions.
+claude-sessions.py: persist & restore Claude Code, Codex CLI, and Antigravity
+CLI (agy) sessions across reboots.
 
-Sits on top of tmux-resurrect / tmux-continuum (which already persist the
+Sits on top of tmux-resurrect / tmux-continuum (which persist the
 window/pane/layout/cwd tree). This layer adds the one thing resurrect cannot:
 re-attaching each restored pane to its exact agent conversation.
 
 Subcommands
-  snapshot   : detect every tmux pane running Claude Code or Codex, resolve its
-               exact session id, and write a manifest. Wire to resurrect's
-               @resurrect-hook-post-save-all hook so it runs in lockstep with
-               every resurrect/continuum save.
-  restore    : read the latest manifest and, for each saved agent pane that came
-               back as a bare shell, inject the appropriate resume command.
-               Wire to @resurrect-hook-post-restore-all so it runs after
-               continuum rebuilds the layout. Launches are staggered to avoid a
-               thundering herd of transcript loads.
-  list       : print the current live detection (for testing / sanity).
-  codex-hook : consume a Codex SessionStart hook payload from stdin and record
-               its exact session_id against the inherited TMUX_PANE.
+  snapshot       : detect every tmux pane running Claude Code, Codex, or agy,
+                   resolve its exact session/conversation id, and write a
+                   manifest. Wire to resurrect's @resurrect-hook-post-save-all
+                   hook so it runs in lockstep with every resurrect save.
+  restore        : read the latest manifest and, for each saved agent pane that
+                   came back as a bare shell, inject the appropriate resume
+                   command. Wire to @resurrect-hook-post-restore-all so it runs
+                   after resurrect rebuilds the layout. Launches are staggered
+                   to avoid a thundering herd of transcript loads.
+  list           : print the current live detection (for testing / sanity).
+  status         : check save freshness, resurrect structural health, live
+                   resolution coverage, and recent hook warnings. Exits non-zero
+                   when tmux is running and saves are stale or unhealthy.
+  codex-hook     : consume a Codex SessionStart hook payload from stdin and
+                   record its exact session_id against the inherited TMUX_PANE.
+  answer-prompts : manually sweep live Claude panes for the resume-mode menu.
 
-Claude detection is exact, not heuristic. Claude injects
-CLAUDE_CODE_SESSION_ID into child environments; we climb from those children
-to their Claude ancestor and join its tty to tmux.
-
-Codex exposes session_id through its stable SessionStart hook API. The hook
-registry is the primary mapping. For sessions that predate the hook, snapshot
-can recover the exact top-level rollout held open by the live Codex process;
-an explicit `codex resume <uuid>` argv is the final fallback.
+Exact session detection (no mtime/title guessing):
+  Claude Code : reads <config_dir>/sessions/<pid>.json across ~/.claude and
+                ~/.claude-* (preserving CLAUDE_CONFIG_DIR on restore), with
+                CLAUDE_CODE_SESSION_ID child-env and --resume argv fallbacks.
+  Antigravity : inspects each live agy/antigravity master via a single batched
+                lsof call for ~/.gemini/antigravity-cli/presence/<uuid>.lock,
+                with --conversation/--resume argv and child-env fallbacks.
+  Codex CLI   : uses the SessionStart hook registry (ignoring shared app-server
+                daemon invocations that lack per-pane TMUX_PANE), per-process
+                lsof (rollout files and thread-writer-locks), explicit
+                `codex resume <uuid>` argv, and an exact 1-to-1 CWD bijection
+                against the shared app-server daemon's live top-level locks.
 """
 from __future__ import annotations
 
@@ -38,13 +47,25 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 
-TMUX = shutil.which("tmux") or ("/usr/bin/tmux" if os.path.exists("/usr/bin/tmux") else "/opt/homebrew/bin/tmux")
-LSOF = shutil.which("lsof") or ("/usr/bin/lsof" if os.path.exists("/usr/bin/lsof") else "/usr/sbin/lsof")
+# tmux 3.8a sanitizes tab delimiters in format output to '_' under POSIX/C
+# locale (for example under launchd); ensure a UTF-8 locale for subprocesses.
+if not any(os.environ.get(k) for k in ("LC_ALL", "LC_CTYPE", "LANG")):
+    os.environ["LC_CTYPE"] = "en_US.UTF-8"
+
+TMUX = (
+    shutil.which("tmux")
+    or ("/opt/homebrew/bin/tmux" if os.path.exists("/opt/homebrew/bin/tmux") else "/usr/bin/tmux")
+)
+LSOF = (
+    shutil.which("lsof")
+    or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else "/usr/bin/lsof")
+)
 HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get(
     "AGENT_SESSIONS_STATE_DIR",
@@ -55,20 +76,36 @@ LATEST = os.environ.get(
     "AGENT_SESSIONS_MANIFEST",
     os.environ.get("CLAUDE_SESSIONS_MANIFEST", os.path.join(STATE_DIR, "latest.json")),
 )
-CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
-CODEX_SESSIONS = os.path.join(HOME, ".codex", "sessions")
+HOOK_LOG = os.path.join(STATE_DIR, "hook.log")
+CLAUDE_DEFAULT_CONFIG_DIR = os.path.join(HOME, ".claude")
+CLAUDE_PROJECTS = os.path.join(CLAUDE_DEFAULT_CONFIG_DIR, "projects")
+CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
+CODEX_SESSIONS = os.path.join(CODEX_HOME, "sessions")
+CODEX_LOCKS = os.path.join(CODEX_HOME, "thread-writer-locks")
+CODEX_STATE_DB = os.path.join(CODEX_HOME, "state_5.sqlite")
 CODEX_REGISTRY = os.path.join(STATE_DIR, "codex-registry.json")
+AGY_HOME = os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or os.path.join(
+    HOME, ".gemini", "antigravity-cli"
+)
+AGY_PRESENCE = os.path.join(AGY_HOME, "presence")
+AGY_CONVERSATIONS = os.path.join(AGY_HOME, "conversations")
+AGY_SUMMARIES_DB = os.path.join(AGY_HOME, "conversation_summaries.db")
 SNAPSHOT_LOCK = os.path.join(STATE_DIR, "snapshot.lock")
+
+AGENTS = ("claude", "codex", "agy")
 KEEP_HISTORY = 30  # floor: never keep fewer than this many manifests
 KEEP_DAYS = 7  # retain all manifests newer than this, regardless of count
 KEEP_CODEX_REGISTRY = 200  # stale tmux pane ids are harmless, but bound the file
-SETTLE_SECONDS = 1.0  # let resurrect-restored shells reach a prompt first
+SETTLE_SECONDS = float(os.environ.get("AGENT_RESTORE_SETTLE", "1.0"))
+SHELL_WAIT_SECONDS = float(os.environ.get("AGENT_SHELL_WAIT_SECONDS", "8.0"))
 STAGGER_SECONDS = float(
     os.environ.get(
         "AGENT_RESTORE_STAGGER",
         os.environ.get("CLAUDE_RESTORE_STAGGER", "0.4"),
     )
 )
+MAX_SAVE_AGE_MINUTES = float(os.environ.get("AGENT_MAX_SAVE_AGE_MINUTES", "60"))
+
 # Claude Code >= 2.1.226 interposes an interactive "resume from summary or
 # full?" menu when resuming an old or large session; a restored pane blocks
 # there until answered. "summary" and "full" pick that option; "off" disables
@@ -80,15 +117,91 @@ PROMPT_POLL_SECONDS = 3.0
 # single marker can appear in ordinary scrollback (for example a pane that
 # printed this script's own output).
 RESUME_PROMPT_MARKERS = ("Resume from summary", "Enter to confirm")
+# Signals that a resumed Claude pane has bypassed the summary/full menu and
+# reached its interactive prompt.
+CLAUDE_READY_MARKERS = ("? for shortcuts", "shift+tab", "bypass permissions", "auto mode")
 
 UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 UUID_PATTERN = re.compile(rf"^{UUID_RE}$")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+")  # tmux reports Claude's version as its command
 SHELLS = {"fish", "-fish", "bash", "-bash", "zsh", "-zsh", "sh", "-sh", "login"}
+INTERACTIVE_BUSY_CMDS = {
+    "claude",
+    "codex",
+    "agy",
+    "antigravity",
+    "nvim",
+    "vim",
+    "vi",
+    "emacs",
+    "ssh",
+    "mosh-client",
+    "glow",
+    "less",
+    "man",
+    "top",
+    "htop",
+    "btop",
+    "tail",
+    "tmux",
+}
+CODEX_NON_INTERACTIVE_SUBCMDS = {
+    "app-server",
+    "exec",
+    "e",
+    "review",
+    "login",
+    "logout",
+    "mcp",
+    "plugin",
+    "remote-control",
+    "app",
+    "completion",
+    "update",
+    "doctor",
+    "sandbox",
+    "debug",
+    "queue",
+    "archive",
+    "delete",
+    "migrate-rollouts",
+    "migrate-nfs-db",
+    "unarchive",
+    "exec-server",
+    "features",
+    "help",
+}
+AGY_NON_INTERACTIVE_SUBCMDS = {
+    "acp",
+    "agent",
+    "agents",
+    "changelog",
+    "conversations",
+    "help",
+    "install",
+    "login",
+    "logout",
+    "mcp",
+    "mic-serve",
+    "models",
+    "plugin",
+    "plugins",
+    "remote-control",
+    "update",
+    "usage",
+}
+
+
+def log(message: str) -> None:
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{stamp} {message}", flush=True)
 
 
 def run(args: list[str]) -> str:
-    return subprocess.run(args, capture_output=True, text=True).stdout
+    try:
+        return subprocess.run(args, capture_output=True, text=True).stdout
+    except OSError:
+        return ""
 
 
 def norm_tty(tty: str) -> str:
@@ -98,6 +211,19 @@ def norm_tty(tty: str) -> str:
 
 def munge(cwd: str) -> str:
     return cwd.replace("/", "-")
+
+
+def munge_claude_strict(cwd: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9-]", "-", cwd)
+
+
+def norm_path(path: str | None) -> str:
+    if not path:
+        return ""
+    try:
+        return os.path.realpath(os.path.expanduser(path))
+    except OSError:
+        return path
 
 
 def command_parts(command: str) -> list[str]:
@@ -117,6 +243,15 @@ def atomic_json_write(path: str, value: object) -> None:
     os.replace(tmp, path)
 
 
+def open_sqlite_ro(path: str) -> sqlite3.Connection | None:
+    if not os.path.exists(path):
+        return None
+    try:
+        return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1.0)
+    except sqlite3.Error:
+        return None
+
+
 # --------------------------------------------------------------------------- #
 # Live process and tmux inspection
 # --------------------------------------------------------------------------- #
@@ -134,24 +269,106 @@ def all_procs() -> dict[str, tuple[str, str, str]]:
     return procs
 
 
+def has_tty(tty: str) -> bool:
+    return bool(tty) and tty not in ("??", "?")
+
+
+def extract_flag_uuid(parts: list[str], flags: tuple[str, ...]) -> str | None:
+    for idx, token in enumerate(parts[1:], start=1):
+        for flag in flags:
+            if token == flag and idx + 1 < len(parts):
+                candidate = parts[idx + 1]
+                if UUID_PATTERN.match(candidate):
+                    return candidate
+            elif token.startswith(flag + "="):
+                candidate = token.split("=", 1)[1]
+                if UUID_PATTERN.match(candidate):
+                    return candidate
+    return None
+
+
+def extract_codex_resume_uuid(parts: list[str]) -> str | None:
+    try:
+        resume_idx = parts.index("resume", 1)
+    except ValueError:
+        return None
+    for token in parts[resume_idx + 1 :]:
+        if UUID_PATTERN.match(token):
+            return token
+    return None
+
+
 def cli_masters(
     procs: dict[str, tuple[str, str, str]], program: str
 ) -> dict[str, dict]:
     """pid -> {pid, tty, argv_id} for top-level interactive agent processes."""
     masters: dict[str, dict] = {}
     for pid, (_ppid, tty, command) in procs.items():
-        parts = command_parts(command)
-        if not parts or os.path.basename(parts[0]) != program:
+        if not has_tty(tty):
             continue
-        match = re.search(rf"(?:^|\s)--resume\s+({UUID_RE})(?:\s|$)", command)
-        if program == "codex":
-            match = re.search(rf"(?:^|\s)resume\s+({UUID_RE})(?:\s|$)", command)
+        parts = command_parts(command)
+        if not parts:
+            continue
+        base = os.path.basename(parts[0])
+        argv_id = None
+        if program == "claude":
+            if base != "claude":
+                continue
+            if any(flag in parts[1:] for flag in ("-p", "--print")):
+                continue
+            argv_id = extract_flag_uuid(parts, ("--resume", "-r"))
+        elif program == "codex":
+            if base != "codex":
+                continue
+            if len(parts) > 1 and parts[1] in CODEX_NON_INTERACTIVE_SUBCMDS:
+                continue
+            argv_id = extract_codex_resume_uuid(parts)
+        elif program == "agy":
+            if base not in ("agy", "antigravity"):
+                continue
+            if len(parts) > 1 and parts[1] in AGY_NON_INTERACTIVE_SUBCMDS:
+                continue
+            if any(
+                flag in parts[1:]
+                for flag in ("-p", "--print", "--prompt")
+            ):
+                continue
+            argv_id = extract_flag_uuid(parts, ("--conversation", "--resume", "-r"))
+        else:
+            if base != program:
+                continue
+            argv_id = extract_flag_uuid(parts, ("--resume",))
+
         masters[pid] = {
             "pid": pid,
             "tty": tty,
-            "argv_id": match.group(1) if match else None,
+            "argv_id": argv_id,
         }
     return masters
+
+
+def codex_daemon_pids(procs: dict[str, tuple[str, str, str]]) -> set[str]:
+    """PIDs of Codex app-server daemon processes."""
+    daemons: set[str] = set()
+    for pid, (_ppid, _tty, command) in procs.items():
+        parts = command_parts(command)
+        if len(parts) >= 2 and os.path.basename(parts[0]) == "codex" and parts[1] == "app-server":
+            daemons.add(pid)
+    return daemons
+
+
+def find_ancestor_in(
+    pid: str,
+    procs: dict[str, tuple[str, str, str]],
+    targets: dict[str, dict] | set[str],
+) -> str | None:
+    hops = 0
+    while pid in procs and hops < 50:
+        if pid in targets:
+            return pid
+        pid = procs[pid][0]
+        hops += 1
+    return None
 
 
 def find_ancestor_master(
@@ -159,21 +376,32 @@ def find_ancestor_master(
     procs: dict[str, tuple[str, str, str]],
     masters: dict[str, dict],
 ) -> str | None:
-    hops = 0
-    while pid in procs and hops < 50:
-        if pid in masters:
-            return pid
-        pid = procs[pid][0]
-        hops += 1
-    return None
+    return find_ancestor_in(pid, procs, masters)
 
 
-def env_session_ids(variable: str) -> dict[str, str]:
-    """pid -> UUID for processes whose environment carries `variable`."""
-    pattern = re.compile(rf"{re.escape(variable)}=({UUID_RE})")
-    out: dict[str, str] = {}
+def batch_lsof(pids: list[str]) -> dict[str, list[str]]:
+    """Run batched lsof calls and return pid -> list of open path names."""
+    if not pids or not os.path.exists(LSOF):
+        return {}
+    result: dict[str, list[str]] = {}
+    chunk_size = 60
+    for idx in range(0, len(pids), chunk_size):
+        chunk = pids[idx : idx + chunk_size]
+        cur_pid: str | None = None
+        for line in run([LSOF, "-a", "-p", ",".join(chunk), "-Fn"]).splitlines():
+            if line.startswith("p"):
+                cur_pid = line[1:]
+                result.setdefault(cur_pid, [])
+            elif line.startswith("n") and cur_pid is not None:
+                result[cur_pid].append(line[1:])
+    return result
+
+
+def scan_process_env(variables: tuple[str, ...]) -> dict[str, dict[str, str]]:
+    """Return variable -> {pid: value} across all visible processes in one pass."""
+    out: dict[str, dict[str, str]] = {var: {} for var in variables}
     if sys.platform.startswith("linux") and os.path.isdir("/proc"):
-        prefix = f"{variable}=".encode()
+        prefixes = {var: f"{var}=".encode() for var in variables}
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
                 continue
@@ -182,22 +410,39 @@ def env_session_ids(variable: str) -> dict[str, str]:
                     raw = fh.read()
             except OSError:
                 continue
-            for item in raw.split(b"\0"):
-                if item.startswith(prefix):
-                    val = item[len(prefix):].decode("utf-8", errors="ignore")
-                    if UUID_PATTERN.match(val):
-                        out[entry] = val
-                    break
+            items = raw.split(b"\0")
+            for var, prefix in prefixes.items():
+                for item in items:
+                    if item.startswith(prefix):
+                        val = item[len(prefix) :].decode("utf-8", errors="ignore")
+                        if val:
+                            out[var][entry] = val
+                        break
         return out
+
     # BSD ps suppresses the environment when a custom -o format is supplied.
+    patterns = {
+        var: re.compile(rf"(?:^|\s){re.escape(var)}=([^\s]+)")
+        for var in variables
+    }
     for line in run(["ps", "eww", "-A"]).splitlines():
-        match = pattern.search(line)
-        if not match:
-            continue
         first = line.split(None, 1)
-        if first and first[0].isdigit():
-            out[first[0]] = match.group(1)
+        if not (first and first[0].isdigit()):
+            continue
+        pid = first[0]
+        for var, pattern in patterns.items():
+            if var not in line:
+                continue
+            match = pattern.search(line)
+            if match:
+                out[var][pid] = match.group(1)
     return out
+
+
+def env_session_ids(variable: str) -> dict[str, str]:
+    """pid -> UUID for processes whose environment carries `variable`."""
+    raw = scan_process_env((variable,)).get(variable, {})
+    return {pid: val for pid, val in raw.items() if UUID_PATTERN.match(val)}
 
 
 def tmux_panes() -> list[dict]:
@@ -245,27 +490,138 @@ def pane_record(
     session_id: str | None,
     method: str,
     transcript_path: str | None = None,
+    config_dir: str | None = None,
+    cwd: str | None = None,
+    title: str | None = None,
 ) -> dict:
-    record = {
+    record: dict[str, object] = {
         "agent": agent,
         "session": pane["session"],
         "window_index": pane["window_index"],
         "window_name": pane["window_name"],
         "pane_index": pane["pane_index"],
         "pane_id": pane["pane_id"],
-        "cwd": pane["cwd"],
-        "title": pane["title"],
+        "cwd": cwd or pane["cwd"],
+        "title": title if title is not None else pane["title"],
         "session_id": session_id,
         "method": method,
     }
     if transcript_path:
         record["transcript_path"] = transcript_path
+    if config_dir and norm_path(config_dir) != norm_path(CLAUDE_DEFAULT_CONFIG_DIR):
+        record["config_dir"] = config_dir
     return record
+
+
+def pick_tty_master(
+    masters: dict[str, dict],
+    procs: dict[str, tuple[str, str, str]],
+    preferred_pids: set[str] | None = None,
+) -> dict[str, dict]:
+    """Map tty -> master info, preferring outermost / session-backed master."""
+    by_tty: dict[str, list[dict]] = {}
+    for info in masters.values():
+        by_tty.setdefault(info["tty"], []).append(info)
+    chosen: dict[str, dict] = {}
+    for tty, candidates in by_tty.items():
+        if len(candidates) == 1:
+            chosen[tty] = candidates[0]
+            continue
+        # Drop candidates whose parent chain includes another candidate on the same tty.
+        cand_pids = {c["pid"] for c in candidates}
+        top_level = [
+            c
+            for c in candidates
+            if find_ancestor_in(procs[c["pid"]][0], procs, cand_pids) is None
+        ]
+        pool = top_level or candidates
+        if preferred_pids:
+            preferred = [c for c in pool if c["pid"] in preferred_pids]
+            if preferred:
+                pool = preferred
+        chosen[tty] = sorted(pool, key=lambda c: int(c["pid"]))[-1]
+    return chosen
 
 
 # --------------------------------------------------------------------------- #
 # Claude detection
 # --------------------------------------------------------------------------- #
+def discover_claude_config_dirs(extra_dirs: list[str] | None = None) -> list[str]:
+    candidates: list[str] = [CLAUDE_DEFAULT_CONFIG_DIR]
+    env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if env_dir:
+        candidates.append(os.path.expanduser(env_dir))
+    try:
+        for entry in sorted(os.listdir(HOME)):
+            if not entry.startswith(".claude-"):
+                continue
+            full = os.path.join(HOME, entry)
+            if os.path.isdir(full) and (
+                os.path.isdir(os.path.join(full, "sessions"))
+                or os.path.isdir(os.path.join(full, "projects"))
+            ):
+                candidates.append(full)
+    except OSError:
+        pass
+    for extra in extra_dirs or []:
+        if extra:
+            candidates.append(os.path.expanduser(extra))
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for path in candidates:
+        real = norm_path(path)
+        if real and real not in seen and os.path.isdir(path):
+            seen.add(real)
+            unique.append(path)
+    return unique
+
+
+def load_claude_pid_sessions(config_dirs: list[str]) -> dict[str, dict]:
+    """Read <config_dir>/sessions/<pid>.json -> pid_str: {session_id, cwd, config_dir}."""
+    sessions: dict[str, dict] = {}
+    for cfg in config_dirs:
+        sdir = os.path.join(cfg, "sessions")
+        if not os.path.isdir(sdir):
+            continue
+        for path in glob.glob(os.path.join(sdir, "*.json")):
+            try:
+                with open(path) as fh:
+                    data = json.load(fh)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            pid = data.get("pid")
+            session_id = data.get("sessionId")
+            if pid is None or not isinstance(session_id, str) or not UUID_PATTERN.match(session_id):
+                continue
+            pid_str = str(pid)
+            sessions[pid_str] = {
+                "session_id": session_id,
+                "cwd": data.get("cwd") if isinstance(data.get("cwd"), str) else None,
+                "config_dir": cfg,
+                "tmux": data.get("tmux") if isinstance(data.get("tmux"), str) else None,
+            }
+    return sessions
+
+
+def claude_transcript_path(
+    cwd: str, session_id: str | None, config_dir: str | None = None
+) -> str | None:
+    if not session_id or not UUID_PATTERN.match(session_id):
+        return None
+    projects_dir = os.path.join(config_dir or CLAUDE_DEFAULT_CONFIG_DIR, "projects")
+    if not os.path.isdir(projects_dir):
+        return None
+    for slug in dict.fromkeys((munge(cwd), munge_claude_strict(cwd))):
+        candidate = os.path.join(projects_dir, slug, f"{session_id}.jsonl")
+        if os.path.exists(candidate):
+            return candidate
+    matches = glob.glob(os.path.join(projects_dir, "*", f"{session_id}.jsonl"))
+    return matches[0] if matches else None
+
+
 def claude_tty_session_map(
     procs: dict[str, tuple[str, str, str]],
     masters: dict[str, dict],
@@ -277,6 +633,8 @@ def claude_tty_session_map(
         if info["argv_id"]:
             tty_sid[info["tty"]] = (info["argv_id"], "argv")
     for env_pid, session_id in env.items():
+        if not UUID_PATTERN.match(session_id):
+            continue
         master_pid = find_ancestor_master(env_pid, procs, masters)
         if master_pid:
             tty_sid[masters[master_pid]["tty"]] = (session_id, "env")
@@ -284,21 +642,73 @@ def claude_tty_session_map(
 
 
 def detect_claude(
-    panes: list[dict], procs: dict[str, tuple[str, str, str]]
+    panes: list[dict],
+    procs: dict[str, tuple[str, str, str]],
+    env_cache: dict[str, dict[str, str]] | None = None,
 ) -> list[dict]:
     masters = cli_masters(procs, "claude")
-    tty_sid = claude_tty_session_map(
-        procs,
-        masters,
-        env_session_ids("CLAUDE_CODE_SESSION_ID"),
-    )
+    env_cfg_map = (env_cache or {}).get("CLAUDE_CONFIG_DIR", {})
+    config_dirs = discover_claude_config_dirs(list(env_cfg_map.values()))
+    pid_sessions = load_claude_pid_sessions(config_dirs)
+    by_tty = pick_tty_master(masters, procs, preferred_pids=set(pid_sessions.keys()))
+
+    # Only scan child-env CLAUDE_CODE_SESSION_ID if any Claude master lacks a session file.
+    missing_session_file = any(info["pid"] not in pid_sessions for info in by_tty.values())
+    tty_env_sid: dict[str, tuple[str, str]] = {}
+    if missing_session_file:
+        if env_cache is None:
+            env_cache = scan_process_env(("CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR"))
+            env_cfg_map = env_cache.get("CLAUDE_CONFIG_DIR", {})
+            extra_dirs = discover_claude_config_dirs(list(env_cfg_map.values()))
+            if len(extra_dirs) > len(config_dirs):
+                pid_sessions = load_claude_pid_sessions(extra_dirs)
+        tty_env_sid = claude_tty_session_map(
+            procs,
+            masters,
+            env_cache.get("CLAUDE_CODE_SESSION_ID", {}),
+        )
+
     records = []
     for pane in panes:
-        is_claude = bool(VERSION_RE.match(pane["command"])) or pane["command"] == "claude"
-        if not is_claude:
+        tty = norm_tty(pane["tty"])
+        master = by_tty.get(tty)
+        is_claude_cmd = bool(VERSION_RE.match(pane["command"])) or pane["command"] == "claude"
+        if not master and not is_claude_cmd:
             continue
-        session_id, method = tty_sid.get(norm_tty(pane["tty"]), (None, "unresolved"))
-        records.append(pane_record(pane, "claude", session_id, method))
+
+        session_id: str | None = None
+        method = "unresolved"
+        config_dir: str | None = None
+        cwd = pane["cwd"]
+
+        if master:
+            info = pid_sessions.get(master["pid"])
+            if info:
+                session_id = info["session_id"]
+                config_dir = info["config_dir"]
+                if info.get("cwd") and os.path.isdir(info["cwd"]):
+                    cwd = info["cwd"]
+                method = "session-file"
+            else:
+                config_dir = env_cfg_map.get(master["pid"])
+                if tty in tty_env_sid:
+                    session_id, method = tty_env_sid[tty]
+                elif master["argv_id"]:
+                    session_id = master["argv_id"]
+                    method = "argv"
+        elif tty in tty_env_sid:
+            session_id, method = tty_env_sid[tty]
+
+        records.append(
+            pane_record(
+                pane,
+                "claude",
+                session_id,
+                method,
+                config_dir=config_dir,
+                cwd=cwd,
+            )
+        )
     return records
 
 
@@ -315,16 +725,107 @@ def load_codex_registry() -> dict[str, dict]:
     return panes if isinstance(panes, dict) else {}
 
 
-def codex_transcript_path(session_id: str | None, hint: str | None = None) -> str | None:
+def is_codex_subagent_source(source: object) -> bool:
+    if isinstance(source, dict):
+        return "subagent" in source
+    if isinstance(source, str):
+        if source.startswith("{"):
+            try:
+                parsed = json.loads(source)
+                if isinstance(parsed, dict) and "subagent" in parsed:
+                    return True
+            except json.JSONDecodeError:
+                pass
+        return '"subagent"' in source
+    return False
+
+
+def load_codex_state_threads(
+    thread_ids: set[str] | None = None,
+) -> dict[str, dict]:
+    """Read thread metadata from ~/.codex/state_5.sqlite (fail-open)."""
+    con = open_sqlite_ro(CODEX_STATE_DB)
+    if con is None:
+        return {}
+    threads: dict[str, dict] = {}
+    try:
+        cur = con.cursor()
+        if thread_ids is not None:
+            ids = [tid for tid in thread_ids if UUID_PATTERN.match(tid)]
+            if not ids:
+                return {}
+            placeholders = ",".join("?" for _ in ids)
+            rows = cur.execute(
+                f"SELECT id, cwd, rollout_path, source, archived FROM threads WHERE id IN ({placeholders})",
+                ids,
+            ).fetchall()
+        else:
+            rows = cur.execute(
+                "SELECT id, cwd, rollout_path, source, archived FROM threads"
+            ).fetchall()
+        for tid, cwd, rollout_path, source, archived in rows:
+            if isinstance(tid, str):
+                threads[tid] = {
+                    "id": tid,
+                    "cwd": cwd or "",
+                    "rollout_path": rollout_path or "",
+                    "source": source,
+                    "archived": int(archived or 0),
+                }
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+    return threads
+
+
+def codex_transcript_path(
+    session_id: str | None,
+    hint: str | None = None,
+    state_threads: dict[str, dict] | None = None,
+) -> str | None:
     if not session_id or not UUID_PATTERN.match(session_id):
         return None
     if hint and os.path.exists(hint):
         return hint
-    matches = glob.glob(
-        os.path.join(CODEX_SESSIONS, "**", f"*{session_id}.jsonl"),
-        recursive=True,
+    thread = (
+        state_threads.get(session_id)
+        if state_threads is not None
+        else load_codex_state_threads({session_id}).get(session_id)
     )
-    return matches[0] if matches else None
+    if thread:
+        rollout = thread.get("rollout_path")
+        if rollout and os.path.exists(rollout):
+            return rollout
+    for pattern in (f"*{session_id}.jsonl", f"*{session_id}_*.jsonl"):
+        matches = glob.glob(
+            os.path.join(CODEX_SESSIONS, "**", pattern),
+            recursive=True,
+        )
+        if matches:
+            return sorted(matches)[-1]
+    return None
+
+
+def codex_session_resumable(
+    session_id: str | None,
+    hint: str | None = None,
+    state_threads: dict[str, dict] | None = None,
+) -> tuple[bool, str | None]:
+    """Return (is_resumable, transcript_file_or_None)."""
+    if not session_id or not UUID_PATTERN.match(session_id):
+        return False, None
+    path = codex_transcript_path(session_id, hint, state_threads)
+    if path:
+        return True, path
+    thread = (
+        state_threads.get(session_id)
+        if state_threads is not None
+        else load_codex_state_threads({session_id}).get(session_id)
+    )
+    if thread and thread.get("archived", 0) == 0:
+        return True, None
+    return False, None
 
 
 def read_codex_session_meta(path: str) -> dict | None:
@@ -342,49 +843,83 @@ def read_codex_session_meta(path: str) -> dict | None:
     return payload
 
 
-def codex_lsof_candidates(master_pid: str) -> list[dict]:
-    """Return top-level Codex rollouts currently held open by a master process."""
-    if not os.path.exists(LSOF):
-        return []
+def codex_lsof_candidates(
+    open_paths: list[str], state_threads: dict[str, dict]
+) -> list[dict]:
+    """Return top-level Codex sessions currently held open by a master process."""
     candidates: dict[str, dict] = {}
-    for line in run([LSOF, "-a", "-p", master_pid, "-Fn"]).splitlines():
-        if not line.startswith("n"):
-            continue
-        path = line[1:]
-        if not (
-            path.startswith(CODEX_SESSIONS + os.sep)
+    lock_prefix = CODEX_LOCKS + os.sep
+    sessions_prefix = CODEX_SESSIONS + os.sep
+    for path in open_paths:
+        if (
+            path.startswith(sessions_prefix)
             and os.path.basename(path).startswith("rollout-")
             and path.endswith(".jsonl")
         ):
-            continue
-        payload = read_codex_session_meta(path)
-        if not payload:
-            continue
-        source = payload.get("source")
-        if isinstance(source, dict) and "subagent" in source:
-            continue
-        session_id = payload["id"]
-        candidates[session_id] = {
-            "session_id": session_id,
-            "cwd": payload.get("cwd"),
-            "transcript_path": path,
-        }
+            payload = read_codex_session_meta(path)
+            if not payload:
+                continue
+            if is_codex_subagent_source(payload.get("source")):
+                continue
+            session_id = payload["id"]
+            candidates[session_id] = {
+                "session_id": session_id,
+                "cwd": payload.get("cwd"),
+                "transcript_path": path,
+            }
+        elif path.startswith(lock_prefix) and path.endswith(".lock"):
+            tid = os.path.basename(path)[:-5]
+            if not UUID_PATTERN.match(tid) or tid in candidates:
+                continue
+            thread = state_threads.get(tid)
+            if thread:
+                if thread.get("archived", 0) != 0 or is_codex_subagent_source(
+                    thread.get("source")
+                ):
+                    continue
+                tpath = thread.get("rollout_path")
+                candidates[tid] = {
+                    "session_id": tid,
+                    "cwd": thread.get("cwd"),
+                    "transcript_path": tpath if tpath and os.path.exists(tpath) else None,
+                }
+            else:
+                # Fallback when state_5.sqlite isn't present (for example in isolated tests).
+                tpath = codex_transcript_path(tid, state_threads={})
+                if tpath:
+                    payload = read_codex_session_meta(tpath)
+                    if payload and not is_codex_subagent_source(payload.get("source")):
+                        candidates[tid] = {
+                            "session_id": tid,
+                            "cwd": payload.get("cwd"),
+                            "transcript_path": tpath,
+                        }
     return list(candidates.values())
 
 
-def codex_lsof_session(master_pid: str, cwd: str) -> dict | None:
-    candidates = codex_lsof_candidates(master_pid)
-    cwd_matches = [candidate for candidate in candidates if candidate.get("cwd") == cwd]
+def codex_lsof_session(
+    open_paths: list[str], cwd: str, state_threads: dict[str, dict]
+) -> dict | None:
+    candidates = codex_lsof_candidates(open_paths, state_threads)
+    target_cwd = norm_path(cwd)
+    cwd_matches = [
+        candidate
+        for candidate in candidates
+        if norm_path(candidate.get("cwd")) == target_cwd
+    ]
     if len(cwd_matches) == 1:
         return cwd_matches[0]
     if len(candidates) == 1:
         return candidates[0]
-    # Multiple top-level rollouts are ambiguous; unresolved is safer than wrong.
+    # Multiple top-level sessions are ambiguous; unresolved is safer than wrong.
     return None
 
 
 def codex_registry_session(
-    pane: dict, master: dict, registry: dict[str, dict]
+    pane: dict,
+    master: dict,
+    registry: dict[str, dict],
+    state_threads: dict[str, dict],
 ) -> dict | None:
     entry = registry.get(pane["pane_id"])
     if not isinstance(entry, dict):
@@ -397,8 +932,10 @@ def codex_registry_session(
         return None
     if recorded_pid is None and entry.get("cwd") not in (None, pane["cwd"]):
         return None
-    transcript = codex_transcript_path(session_id, entry.get("transcript_path"))
-    if not transcript:
+    resumable, transcript = codex_session_resumable(
+        session_id, entry.get("transcript_path"), state_threads
+    )
+    if not resumable:
         return None
     return {"session_id": session_id, "transcript_path": transcript}
 
@@ -407,53 +944,122 @@ def detect_codex(
     panes: list[dict], procs: dict[str, tuple[str, str, str]]
 ) -> list[dict]:
     masters = cli_masters(procs, "codex")
-    by_tty = {info["tty"]: info for info in masters.values()}
+    by_tty = pick_tty_master(masters, procs)
     registry = load_codex_registry()
-    records = []
+    daemons = codex_daemon_pids(procs)
+
+    # Identify matching panes up front so we can batch lsof once.
+    matched_panes: list[tuple[dict, dict | None]] = []
     for pane in panes:
         master = by_tty.get(norm_tty(pane["tty"]))
-        if not master or not pane["command"].startswith("codex"):
+        if not master and not pane["command"].startswith("codex"):
             continue
+        matched_panes.append((pane, master))
+    if not matched_panes:
+        return []
 
-        session_id = None
-        transcript = None
+    master_pids = [m["pid"] for _, m in matched_panes if m is not None]
+    lsof_pids = list(dict.fromkeys(master_pids + sorted(daemons)))
+    open_by_pid = batch_lsof(lsof_pids)
+
+    # Gather all candidate thread IDs so state_5.sqlite is queried at most once.
+    candidate_ids: set[str] = set()
+    lock_prefix = CODEX_LOCKS + os.sep
+    for paths in open_by_pid.values():
+        for path in paths:
+            if path.startswith(lock_prefix) and path.endswith(".lock"):
+                tid = os.path.basename(path)[:-5]
+                if UUID_PATTERN.match(tid):
+                    candidate_ids.add(tid)
+    for pane, master in matched_panes:
+        if master and master["argv_id"]:
+            candidate_ids.add(master["argv_id"])
+        entry = registry.get(pane["pane_id"])
+        if isinstance(entry, dict) and isinstance(entry.get("session_id"), str):
+            candidate_ids.add(entry["session_id"])
+    state_threads = load_codex_state_threads(candidate_ids) if candidate_ids else {}
+
+    records: list[dict] = []
+    unresolved_indices: list[int] = []
+    claimed_ids: set[str] = set()
+
+    for pane, master in matched_panes:
+        session_id: str | None = None
+        transcript: str | None = None
         method = "unresolved"
 
-        registered = codex_registry_session(pane, master, registry)
-        if registered:
-            session_id = registered["session_id"]
-            transcript = registered["transcript_path"]
-            method = "hook"
+        if master:
+            registered = codex_registry_session(pane, master, registry, state_threads)
+            if registered:
+                session_id = registered["session_id"]
+                transcript = registered["transcript_path"]
+                method = "hook"
+            else:
+                opened = codex_lsof_session(
+                    open_by_pid.get(master["pid"], []), pane["cwd"], state_threads
+                )
+                if opened:
+                    session_id = opened["session_id"]
+                    transcript = opened["transcript_path"]
+                    method = "lsof"
+                elif master["argv_id"]:
+                    session_id = master["argv_id"]
+                    transcript = codex_transcript_path(
+                        session_id, state_threads=state_threads
+                    )
+                    method = "argv"
+
+        if session_id:
+            claimed_ids.add(session_id)
         else:
-            opened = codex_lsof_session(master["pid"], pane["cwd"])
-            if opened:
-                session_id = opened["session_id"]
-                transcript = opened["transcript_path"]
-                method = "lsof"
-            elif master["argv_id"]:
-                session_id = master["argv_id"]
-                transcript = codex_transcript_path(session_id)
-                method = "argv"
+            unresolved_indices.append(len(records))
+        records.append(pane_record(pane, "codex", session_id, method, transcript))
 
-        records.append(
-            pane_record(pane, "codex", session_id, method, transcript)
-        )
+    # Pass 2: exact 1-to-1 CWD bijection against live top-level daemon locks.
+    # Only fills unresolved panes when a CWD has exactly 1 unresolved Codex pane
+    # and exactly 1 unclaimed top-level locked thread in the shared daemon.
+    if unresolved_indices and daemons:
+        daemon_locked: dict[str, dict] = {}
+        for dpid in daemons:
+            for path in open_by_pid.get(dpid, []):
+                if path.startswith(lock_prefix) and path.endswith(".lock"):
+                    tid = os.path.basename(path)[:-5]
+                    if tid in claimed_ids or tid in daemon_locked or not UUID_PATTERN.match(tid):
+                        continue
+                    thread = state_threads.get(tid)
+                    if not thread:
+                        continue
+                    if thread.get("archived", 0) != 0 or is_codex_subagent_source(
+                        thread.get("source")
+                    ):
+                        continue
+                    daemon_locked[tid] = thread
+
+        panes_by_cwd: dict[str, list[int]] = {}
+        for idx in unresolved_indices:
+            panes_by_cwd.setdefault(norm_path(records[idx]["cwd"]), []).append(idx)
+
+        threads_by_cwd: dict[str, list[dict]] = {}
+        for thread in daemon_locked.values():
+            threads_by_cwd.setdefault(norm_path(thread.get("cwd")), []).append(thread)
+
+        for cwd_key, pane_idxs in panes_by_cwd.items():
+            if len(pane_idxs) != 1:
+                continue
+            matching_threads = threads_by_cwd.get(cwd_key, [])
+            if len(matching_threads) != 1:
+                continue
+            thread = matching_threads[0]
+            rec = records[pane_idxs[0]]
+            rec["session_id"] = thread["id"]
+            rec["method"] = "daemon-lock"
+            tpath = codex_transcript_path(
+                thread["id"], thread.get("rollout_path"), state_threads=state_threads
+            )
+            if tpath:
+                rec["transcript_path"] = tpath
+
     return records
-
-
-def detect() -> list[dict]:
-    """Return one record per Claude or Codex tmux pane."""
-    procs = all_procs()
-    panes = tmux_panes()
-    records = detect_claude(panes, procs) + detect_codex(panes, procs)
-    return sorted(
-        records,
-        key=lambda record: (
-            record["session"],
-            int(record["window_index"]),
-            int(record["pane_index"]),
-        ),
-    )
 
 
 def codex_hook() -> int:
@@ -473,6 +1079,13 @@ def codex_hook() -> int:
         return 0  # Codex outside tmux needs no registry entry
 
     procs = all_procs()
+    daemons = codex_daemon_pids(procs)
+    if find_ancestor_in(str(os.getppid()), procs, daemons) is not None:
+        # Under Codex's shared managed app-server daemon, SessionStart runs in
+        # the daemon's environment (inheriting whichever pane spawned the daemon
+        # first), NOT the calling pane's environment. Refuse to poison that pane.
+        return 0
+
     masters = cli_masters(procs, "codex")
     master_pid = find_ancestor_master(str(os.getppid()), procs, masters)
     if master_pid is None:
@@ -514,6 +1127,163 @@ def codex_hook() -> int:
         atomic_json_write(CODEX_REGISTRY, registry)
         fcntl.flock(lock, fcntl.LOCK_UN)
     return 0
+
+
+# --------------------------------------------------------------------------- #
+# Antigravity CLI (agy) detection
+# --------------------------------------------------------------------------- #
+def agy_conversation_path(session_id: str | None) -> str | None:
+    if not session_id or not UUID_PATTERN.match(session_id):
+        return None
+    for ext in (".db", ".pb"):
+        candidate = os.path.join(AGY_CONVERSATIONS, f"{session_id}{ext}")
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def load_agy_titles(conversation_ids: set[str]) -> dict[str, str]:
+    """Read human-readable titles from conversation_summaries.db (fail-open)."""
+    ids = [cid for cid in conversation_ids if UUID_PATTERN.match(cid)]
+    if not ids:
+        return {}
+    con = open_sqlite_ro(AGY_SUMMARIES_DB)
+    if con is None:
+        return {}
+    titles: dict[str, str] = {}
+    try:
+        placeholders = ",".join("?" for _ in ids)
+        rows = con.execute(
+            f"SELECT conversation_id, title FROM conversation_summaries WHERE conversation_id IN ({placeholders})",
+            ids,
+        ).fetchall()
+        for cid, title in rows:
+            if isinstance(cid, str) and isinstance(title, str) and title.strip():
+                titles[cid] = title.strip()
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+    return titles
+
+
+def agy_presence_lock_id(open_paths: list[str]) -> str | None:
+    """Return the exact conversation UUID held via presence/<uuid>.lock."""
+    prefix = norm_path(AGY_PRESENCE) + os.sep
+    raw_prefix = AGY_PRESENCE + os.sep
+    found: set[str] = set()
+    for path in open_paths:
+        if not path.endswith(".lock"):
+            continue
+        if path.startswith(raw_prefix) or path.startswith(prefix):
+            cid = os.path.basename(path)[:-5]
+            if UUID_PATTERN.match(cid):
+                found.add(cid)
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def detect_agy(
+    panes: list[dict],
+    procs: dict[str, tuple[str, str, str]],
+    env_cache: dict[str, dict[str, str]] | None = None,
+) -> list[dict]:
+    masters = cli_masters(procs, "agy")
+    by_tty = pick_tty_master(masters, procs)
+
+    matched_panes: list[tuple[dict, dict | None]] = []
+    for pane in panes:
+        master = by_tty.get(norm_tty(pane["tty"]))
+        is_agy_cmd = pane["command"] in ("agy", "antigravity")
+        if not master and not is_agy_cmd:
+            continue
+        matched_panes.append((pane, master))
+    if not matched_panes:
+        return []
+
+    master_pids = [m["pid"] for _, m in matched_panes if m is not None]
+    open_by_pid = batch_lsof(master_pids)
+
+    # First resolve via presence lock and argv.
+    resolved_rows: list[tuple[dict, dict | None, str | None, str]] = []
+    need_env_fallback = False
+    for pane, master in matched_panes:
+        session_id: str | None = None
+        method = "unresolved"
+        if master:
+            lock_id = agy_presence_lock_id(open_by_pid.get(master["pid"], []))
+            if lock_id:
+                session_id = lock_id
+                method = "presence"
+            elif master["argv_id"]:
+                session_id = master["argv_id"]
+                method = "argv"
+            else:
+                need_env_fallback = True
+        resolved_rows.append((pane, master, session_id, method))
+
+    # Optional child-env fallback only if any master wasn't resolved by presence/argv.
+    tty_env_sid: dict[str, str] = {}
+    if need_env_fallback:
+        if env_cache is None:
+            env_cache = scan_process_env(
+                ("ANTIGRAVITY_ROOT_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID")
+            )
+        for var in ("ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID"):
+            for env_pid, cid in env_cache.get(var, {}).items():
+                if not UUID_PATTERN.match(cid):
+                    continue
+                mpid = find_ancestor_master(env_pid, procs, masters)
+                if mpid:
+                    tty_env_sid[masters[mpid]["tty"]] = cid
+
+    conv_ids = {
+        sid
+        for _, _, sid, _ in resolved_rows
+        if sid is not None
+    } | set(tty_env_sid.values())
+    titles = load_agy_titles(conv_ids) if conv_ids else {}
+
+    records: list[dict] = []
+    for pane, master, session_id, method in resolved_rows:
+        if not session_id and master and master["tty"] in tty_env_sid:
+            session_id = tty_env_sid[master["tty"]]
+            method = "env"
+        conv_path = agy_conversation_path(session_id)
+        pane_title = pane["title"]
+        db_title = titles.get(session_id or "")
+        if db_title and (not pane_title or pane_title == "agy" or pane_title.startswith("agy ")):
+            pane_title = db_title
+        records.append(
+            pane_record(
+                pane,
+                "agy",
+                session_id,
+                method,
+                transcript_path=conv_path,
+                title=pane_title,
+            )
+        )
+    return records
+
+
+def detect() -> list[dict]:
+    """Return one record per Claude, Codex, or agy tmux pane."""
+    procs = all_procs()
+    panes = tmux_panes()
+    # One shared env scan is only triggered lazily if needed by Claude or agy.
+    records = (
+        detect_claude(panes, procs)
+        + detect_codex(panes, procs)
+        + detect_agy(panes, procs)
+    )
+    return sorted(
+        records,
+        key=lambda record: (
+            record["session"],
+            int(record["window_index"]),
+            int(record["pane_index"]),
+        ),
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -575,52 +1345,44 @@ def repoint_last(last: str, healthy: str) -> None:
 def check_resurrect_save(live_agent_panes: int = 0) -> None:
     """Guard `last` against corrupt resurrect saves; alarm as a side effect.
 
-    resurrect's dumps run as forked subprocesses; on a constrained machine
-    (dark-wake windows, dying battery, memory pressure) their output truncates
-    silently while the save still advances the `last` symlink — burying the
-    newest good save under corrupt ones precisely when nobody is watching
-    (observed 2026-08-06: 16 hours of clamshell dark wakes wrote saves that
-    shrank from 251 panes to 6 while 112 agent panes were provably alive).
-
-    Snapshot runs in lockstep with every save, so validate the save it just
-    paired with, two ways: structurally (a complete save ends with its state
-    line), and against this snapshot's own independent count of live agent
-    panes (a save claiming fewer total panes than there are live agent panes
-    is lying, even if structurally complete). On failure, repoint `last` to
-    the newest healthy save — the restore path then ignores the corrupt data
-    with no one at the keyboard — and leave degraded files on disk for
-    forensics. The alarm still fires for the attended case; /orient surfaces
-    hook.log warnings for the unattended one.
+    On structural failure (missing/broken `last`, unreadable, empty, or cut-off
+    save), repoint `last` to the newest structurally healthy save so boot
+    restore ignores corrupt data unattended. On a live-count cross-check
+    failure, warn without repointing (an older save is not more truthful about
+    current workspace growth).
     """
     directory = resurrect_dir_path()
     last = os.path.join(directory, "last")
-    problem = None
+    problem: str | None = None
+    should_repoint = False
+
     if not os.path.islink(last) and not os.path.exists(last):
         if glob.glob(os.path.join(directory, "tmux_resurrect_*.txt")):
             problem = "saves exist but the `last` symlink is missing"
+            should_repoint = True
         else:
             return  # no resurrect saves yet; nothing to validate
     else:
         target = os.path.realpath(last)
         if not os.path.exists(target):
             problem = f"`last` symlink is broken ({os.path.basename(target)} missing)"
+            should_repoint = True
         else:
             counts = save_section_counts(target)
             name = os.path.basename(target)
             if counts is None:
                 problem = f"cannot read save {name}"
-            elif counts["pane"] and not save_is_structurally_healthy(counts):
+                should_repoint = True
+            elif not save_is_structurally_healthy(counts):
                 problem = (
                     f"save {name} is degraded (panes={counts['pane']} "
                     f"windows={counts['window']} state={counts['state']}) — "
                     "cut off mid-write; the machine may be resource-constrained"
                 )
+                should_repoint = True
             elif (
                 live_agent_panes
                 and counts["pane"] < live_agent_panes
-                # Only meaningful for the save written in lockstep with this
-                # snapshot; an older save is allowed to predate workspace
-                # growth.
                 and time.time() - os.path.getmtime(target) < 120
             ):
                 problem = (
@@ -628,16 +1390,20 @@ def check_resurrect_save(live_agent_panes: int = 0) -> None:
                     f"({counts['pane']} panes recorded, {live_agent_panes} "
                     "agent panes live right now)"
                 )
+                should_repoint = False
+
     if not problem:
         return
 
-    healthy = newest_healthy_save(directory)
-    if healthy and os.path.realpath(last) != os.path.realpath(healthy):
-        repoint_last(last, healthy)
-        problem += f"; repointed last -> {os.path.basename(healthy)}"
-    elif not healthy:
-        problem += "; NO healthy save available to fall back to"
-    print(f"[save-check] WARNING: {problem}")
+    if should_repoint:
+        healthy = newest_healthy_save(directory)
+        if healthy and os.path.realpath(last) != os.path.realpath(healthy):
+            repoint_last(last, healthy)
+            problem += f"; repointed last -> {os.path.basename(healthy)}"
+        elif not healthy:
+            problem += "; NO healthy save available to fall back to"
+
+    log(f"[save-check] WARNING: {problem}")
     subprocess.run(
         [
             TMUX,
@@ -658,20 +1424,13 @@ def snapshot() -> int:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print("[snapshot] skipped: another snapshot is already running")
+            log("[snapshot] skipped: another snapshot is already running")
             return 0
         return snapshot_locked()
 
 
 def capture_windows() -> list[dict]:
-    """Window names, layouts, and rename settings, via a single tmux call.
-
-    This makes the manifest self-sufficient: resurrect's save is assembled
-    from many forked subprocesses and can truncate silently on a constrained
-    machine, but the manifest is written atomically — so the workspace shape
-    recorded here survives even if every resurrect save goes corrupt. Capture
-    only; resurrect remains the restore machinery.
-    """
+    """Window names, layouts, and rename settings, via a single tmux call."""
     fmt = "\t".join(
         (
             "#{session_name}",
@@ -700,15 +1459,11 @@ def snapshot_locked() -> int:
     resolved = [record for record in records if record["session_id"]]
     agent_counts = {
         agent: sum(1 for record in records if record["agent"] == agent)
-        for agent in ("claude", "codex")
+        for agent in AGENTS
     }
     resolved_counts = {
-        agent: sum(
-            1
-            for record in resolved
-            if record["agent"] == agent
-        )
-        for agent in ("claude", "codex")
+        agent: sum(1 for record in resolved if record["agent"] == agent)
+        for agent in AGENTS
     }
     manifest = {
         "version": 2,
@@ -717,6 +1472,7 @@ def snapshot_locked() -> int:
         "agent_panes": len(records),
         "claude_panes": agent_counts["claude"],
         "codex_panes": agent_counts["codex"],
+        "agy_panes": agent_counts["agy"],
         "resolved": len(resolved),
         "panes": records,
         "windows": capture_windows(),
@@ -726,9 +1482,7 @@ def snapshot_locked() -> int:
     atomic_json_write(history_path, manifest)
     atomic_json_write(LATEST, manifest)
 
-    # Age-based retention with a count floor: the manifest that matters is the
-    # one written just before a disaster, and you may not notice the loss for
-    # days — count-based pruning would evict it within hours of normal uptime.
+    # Age-based retention with a count floor.
     history = sorted(glob.glob(os.path.join(STATE_DIR, "manifest-*.json")))
     cutoff = time.time() - KEEP_DAYS * 86400
     for old in history[:-KEEP_HISTORY]:
@@ -742,11 +1496,12 @@ def snapshot_locked() -> int:
     message = (
         f"[snapshot] {len(resolved)}/{len(records)} agent panes resolved "
         f"({resolved_counts['claude']}/{agent_counts['claude']} Claude, "
-        f"{resolved_counts['codex']}/{agent_counts['codex']} Codex) -> {LATEST}"
+        f"{resolved_counts['codex']}/{agent_counts['codex']} Codex, "
+        f"{resolved_counts['agy']}/{agent_counts['agy']} agy) -> {LATEST}"
     )
     if unresolved:
         message += f" ({unresolved} unresolved)"
-    print(message)
+    log(message)
     check_resurrect_save(live_agent_panes=len(records))
     return 0
 
@@ -774,6 +1529,19 @@ def pane_state(target: str) -> tuple[str, str] | None:
     return command, path
 
 
+def is_shell_command(command: str) -> bool:
+    return command in SHELLS or os.path.basename(command) in SHELLS
+
+
+def is_known_busy_command(command: str) -> bool:
+    base = os.path.basename(command)
+    return (
+        base in INTERACTIVE_BUSY_CMDS
+        or bool(VERSION_RE.match(command))
+        or base.startswith("codex")
+    )
+
+
 def find_target(record: dict) -> str | None:
     """Locate the restored pane. Prefer indexes, then window name + pane index."""
     primary = f"{record['session']}:{record['window_index']}.{record['pane_index']}"
@@ -791,19 +1559,70 @@ def find_target(record: dict) -> str | None:
     return None
 
 
-def transcript_for(record: dict, agent: str, session_id: str | None) -> str | None:
+def wait_for_pane_shell(
+    target: str, deadline: float
+) -> tuple[str, str] | None:
+    """Wait briefly if a freshly booted shell is still running rc init commands."""
+    state = pane_state(target)
+    if state is None:
+        return None
+    command, _ = state
+    if is_shell_command(command) or is_known_busy_command(command):
+        return state
+    while time.monotonic() < deadline:
+        time.sleep(0.4)
+        state = pane_state(target)
+        if state is None:
+            return None
+        command, _ = state
+        if is_shell_command(command) or is_known_busy_command(command):
+            return state
+    return state
+
+
+def transcript_for(
+    record: dict,
+    agent: str,
+    session_id: str | None,
+    codex_state: dict[str, dict] | None = None,
+) -> str | None:
     if not session_id:
         return None
     if agent == "claude":
-        path = os.path.join(
-            CLAUDE_PROJECTS,
-            munge(record["cwd"]),
-            f"{session_id}.jsonl",
+        return claude_transcript_path(
+            record["cwd"], session_id, record.get("config_dir")
         )
-        return path if os.path.exists(path) else None
     if agent == "codex":
-        return codex_transcript_path(session_id, record.get("transcript_path"))
+        resumable, path = codex_session_resumable(
+            session_id, record.get("transcript_path"), state_threads=codex_state
+        )
+        return path or (f"sqlite:{session_id}" if resumable else None)
+    if agent == "agy":
+        return agy_conversation_path(session_id)
     return None
+
+
+def restore_command_for(
+    record: dict, agent: str, session_id: str | None, has_transcript: bool
+) -> str:
+    if agent == "claude":
+        cmd = f"claude --resume {shlex.quote(session_id)}" if has_transcript and session_id else "claude"
+        config_dir = record.get("config_dir")
+        if config_dir and norm_path(config_dir) != norm_path(CLAUDE_DEFAULT_CONFIG_DIR):
+            cmd = f"env CLAUDE_CONFIG_DIR={shlex.quote(config_dir)} {cmd}"
+        return cmd
+    if agent == "codex":
+        return f"codex resume {shlex.quote(session_id)}" if has_transcript and session_id else "codex"
+    if agent == "agy":
+        return f"agy --conversation={shlex.quote(session_id)}" if has_transcript and session_id else "agy"
+    return ""
+
+
+def claude_screen_looks_ready(screen: str) -> bool:
+    if any(marker in screen for marker in RESUME_PROMPT_MARKERS):
+        return False
+    lower = screen.lower()
+    return ("❯" in screen) and any(marker in lower for marker in CLAUDE_READY_MARKERS)
 
 
 def answer_resume_prompts(
@@ -814,13 +1633,12 @@ def answer_resume_prompts(
 ) -> list[str]:
     """Watch panes for Claude's resume-mode menu and confirm `choice` on each.
 
-    Panes reach the menu at very different speeds (each loads its transcript
-    first), so this polls until every watched pane has been answered or the
-    timeout lapses. A pane that resumes without ever showing the menu simply
-    stays pending until timeout; the polling is cheap. Returns the targets
-    that were answered.
+    Drops panes early once they have settled at Claude's interactive prompt for
+    two consecutive polls without showing the menu, so normal boots finish in
+    seconds rather than blocking for the full timeout.
     """
     pending = dict.fromkeys(targets)
+    ready_polls: dict[str, int] = {}
     answered: list[str] = []
     deadline = time.monotonic() + timeout
     while pending and time.monotonic() < deadline:
@@ -839,9 +1657,6 @@ def answer_resume_prompts(
                 subprocess.run([TMUX, "send-keys", "-t", target, *keys])
                 answered.append(target)
                 del pending[target]
-                # Summarized lanes lose context silently; leave a manifest of
-                # which ones, so "did the reboot lobotomize anything I care
-                # about?" is a grep instead of a memory exercise.
                 where = run(
                     [
                         TMUX,
@@ -852,77 +1667,117 @@ def answer_resume_prompts(
                         "#{session_name}:#{window_index} #{window_name} — #{pane_title}",
                     ]
                 ).strip()
-                print(f"[answer-prompts] {choice}: {target} {where[:90]}")
+                log(f"[answer-prompts] {choice}: {target} {where[:90]}")
+            elif claude_screen_looks_ready(screen):
+                ready_polls[target] = ready_polls.get(target, 0) + 1
+                if ready_polls[target] >= 2:
+                    del pending[target]
+            else:
+                ready_polls[target] = 0
         if pending:
             time.sleep(poll)
     return answered
 
 
+def live_agent_ttys(procs: dict[str, tuple[str, str, str]]) -> set[str]:
+    """Normalized TTYs currently hosting any interactive Claude, Codex, or agy."""
+    ttys: set[str] = set()
+    for agent in AGENTS:
+        for info in cli_masters(procs, agent).values():
+            ttys.add(info["tty"])
+    return ttys
+
+
 def restore(dry: bool = False) -> int:
     if not os.path.exists(LATEST):
-        print(f"[restore] no manifest at {LATEST}; nothing to do")
+        log(f"[restore] no manifest at {LATEST}; nothing to do")
         return 0
     with open(LATEST) as fh:
         manifest = json.load(fh)
     panes = manifest.get("panes", [])
     if not panes:
-        print("[restore] manifest has no agent panes")
+        log("[restore] manifest has no agent panes")
         return 0
 
     if not dry:
-        # Pin the manifest this restore acted on. Later snapshots overwrite
-        # latest.json with whatever the workspace looks like *afterwards* — if
-        # the layout came back truncated, the pre-crash truth would otherwise
-        # survive only in timestamped history. The pin keeps it at a known
-        # path: rerun with AGENT_SESSIONS_MANIFEST=restored-from.json after
-        # recovering the layout.
         try:
             shutil.copy(LATEST, os.path.join(STATE_DIR, "restored-from.json"))
         except OSError as exc:
-            print(f"[restore] could not pin manifest: {exc}")
+            log(f"[restore] could not pin manifest: {exc}")
         time.sleep(SETTLE_SECONDS)
 
-    resumed = {"claude": 0, "codex": 0}
-    fresh = {"claude": 0, "codex": 0}
+    codex_ids = {
+        rec["session_id"]
+        for rec in panes
+        if rec.get("agent") == "codex" and rec.get("session_id")
+    }
+    codex_state = load_codex_state_threads(codex_ids) if codex_ids else {}
+
+    live_panes = tmux_panes()
+    by_primary: dict[str, dict] = {}
+    by_name: dict[tuple[str, str, str], dict] = {}
+    for pane in live_panes:
+        addr = f"{pane['session']}:{pane['window_index']}.{pane['pane_index']}"
+        by_primary[addr] = pane
+        by_name.setdefault(
+            (pane["session"], pane["window_name"], pane["pane_index"]), pane
+        )
+    agent_ttys = live_agent_ttys(all_procs())
+
+    shell_deadline = time.monotonic() + SHELL_WAIT_SECONDS
+    resumed = {agent: 0 for agent in AGENTS}
+    fresh = {agent: 0 for agent in AGENTS}
     skipped = 0
     missing = 0  # recorded panes with no home in the restored layout
     watch_targets: list[str] = []  # Claude panes we resumed; only they get the menu
+
     for record in panes:
         # Version-1 manifests contained only Claude records and no agent field.
         agent = record.get("agent", "claude")
-        if agent not in ("claude", "codex"):
+        if agent not in AGENTS:
             skipped += 1
             continue
 
-        target = find_target(record)
-        if target is None:
-            print(
+        primary = f"{record['session']}:{record['window_index']}.{record['pane_index']}"
+        pane = by_primary.get(primary) or by_name.get(
+            (record["session"], record["window_name"], record["pane_index"])
+        )
+        if pane is None:
+            log(
                 f"[restore] skip (pane not found): "
-                f"{record['session']}:{record['window_index']}.{record['pane_index']} "
-                f"{record.get('title', '')[:40]}"
+                f"{primary} {record.get('title', '')[:40]}"
             )
             missing += 1
             continue
 
-        state = pane_state(target)
-        if state is None:
+        target = f"{pane['session']}:{pane['window_index']}.{pane['pane_index']}"
+        # Skip panes already hosting an interactive agent on their TTY — even
+        # when tmux reports `fish` because the agent runs inside `fish -C ...`.
+        if norm_tty(pane["tty"]) in agent_ttys:
             skipped += 1
             continue
-        current_command, current_path = state
-        if not (
-            current_command in SHELLS
-            or os.path.basename(current_command) in SHELLS
+
+        current_command = pane["command"]
+        current_path = pane["cwd"]
+        if (
+            not dry
+            and not is_shell_command(current_command)
+            and not is_known_busy_command(current_command)
         ):
+            state = wait_for_pane_shell(target, shell_deadline)
+            if state is None:
+                skipped += 1
+                continue
+            current_command, current_path = state
+
+        if not is_shell_command(current_command):
             skipped += 1
             continue
 
         session_id = record.get("session_id")
         cwd = record.get("cwd") or current_path
-        transcript = transcript_for(record, agent, session_id)
-        if agent == "claude":
-            command = f"claude --resume {shlex.quote(session_id)}" if transcript else "claude"
-        else:
-            command = f"codex resume {shlex.quote(session_id)}" if transcript else "codex"
+        transcript = transcript_for(record, agent, session_id, codex_state=codex_state)
+        command = restore_command_for(record, agent, session_id, bool(transcript))
         if current_path != cwd:
             command = f"cd {shlex.quote(cwd)} && {command}"
 
@@ -930,8 +1785,11 @@ def restore(dry: bool = False) -> int:
         bucket[agent] += 1
 
         if dry:
-            action = f"resume {agent} {session_id[:8]}" if transcript else f"fresh {agent}"
-            print(f"[dry-run] {target:<16} {action:<23} {record.get('title', '')[:42]}")
+            tag = agent
+            if agent == "claude" and record.get("config_dir"):
+                tag = f"claude({os.path.basename(record['config_dir'])})"
+            action = f"resume {tag} {session_id[:8]}" if transcript else f"fresh {tag}"
+            print(f"[dry-run] {target:<16} {action:<32} {record.get('title', '')[:42]}")
             continue
 
         subprocess.run([TMUX, "send-keys", "-t", target, "--", command, "Enter"])
@@ -942,24 +1800,29 @@ def restore(dry: bool = False) -> int:
     resumed_total = sum(resumed.values())
     fresh_total = sum(fresh.values())
     verb = "would launch" if dry else "launched"
-    print(
+    summary = (
         f"[restore] {verb} {resumed_total + fresh_total} "
         f"({resumed_total} resumed: {resumed['claude']} Claude, "
-        f"{resumed['codex']} Codex; {fresh_total} fresh), "
+        f"{resumed['codex']} Codex, {resumed['agy']} agy; {fresh_total} fresh), "
         f"skipped {skipped} (already running), {missing} not found"
     )
+    if dry:
+        print(summary)
+    else:
+        log(summary)
     if missing:
-        print(
+        warn = (
             f"[restore] WARNING: {missing} recorded agent panes had no home in "
             "the restored layout — the layout is likely truncated. After "
             "recovering it (see save-check / newest healthy save), rerun: "
             f"AGENT_SESSIONS_MANIFEST={os.path.join(STATE_DIR, 'restored-from.json')} "
             "claude-sessions.py restore"
         )
+        print(warn) if dry else log(warn)
     if not dry and watch_targets and RESUME_CHOICE != "off":
         answered = answer_resume_prompts(watch_targets, RESUME_CHOICE)
         if answered:
-            print(
+            log(
                 f"[restore] answered resume-mode menu ({RESUME_CHOICE}) "
                 f"on {len(answered)} Claude panes"
             )
@@ -967,22 +1830,155 @@ def restore(dry: bool = False) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# List
+# List & Status
 # --------------------------------------------------------------------------- #
 def list_live() -> int:
     records = detect()
     for record in records:
         session_id = record["session_id"] or "?" * 8
         location = f"{record['session']}:{record['window_index']}.{record['pane_index']}"
+        agent_label = record["agent"]
+        if record.get("config_dir"):
+            agent_label = f"{agent_label}*"
         print(
-            f"  {record['agent']:<7} {record['method']:<10} {session_id[:8]}  "
+            f"  {agent_label:<8} {record['method']:<12} {session_id[:8]}  "
             f"{location:<10} {record['window_name'][:14]:<14} {record['title'][:40]}"
         )
     resolved = sum(1 for record in records if record["session_id"])
-    claude = sum(1 for record in records if record["agent"] == "claude")
-    codex = sum(1 for record in records if record["agent"] == "codex")
-    print(f"  -> {resolved}/{len(records)} resolved ({claude} Claude, {codex} Codex)")
+    counts = {a: sum(1 for r in records if r["agent"] == a) for a in AGENTS}
+    res_counts = {
+        a: sum(1 for r in records if r["agent"] == a and r["session_id"])
+        for a in AGENTS
+    }
+    print(
+        f"  -> {resolved}/{len(records)} resolved "
+        f"({res_counts['claude']}/{counts['claude']} Claude, "
+        f"{res_counts['codex']}/{counts['codex']} Codex, "
+        f"{res_counts['agy']}/{counts['agy']} agy)"
+    )
     return 0
+
+
+def format_age(seconds: float) -> str:
+    if seconds < 90:
+        return f"{int(seconds)}s"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m"
+    if seconds < 86400 * 2:
+        return f"{seconds / 3600:.1f}h"
+    return f"{seconds / 86400:.1f}d"
+
+
+def status_cmd(argv: list[str]) -> int:
+    """Check save freshness, resurrect health, live detection, and recent warnings."""
+    max_age_min = MAX_SAVE_AGE_MINUTES
+    it = iter(argv)
+    for arg in it:
+        if arg == "--max-age-minutes":
+            max_age_min = float(next(it, max_age_min))
+
+    tmux_alive = bool(run([TMUX, "list-sessions"]).strip())
+    issues: list[str] = []
+    now = time.time()
+
+    # 1. Resurrect save health & age
+    rdir = resurrect_dir_path()
+    last = os.path.join(rdir, "last")
+    if not os.path.islink(last) and not os.path.exists(last):
+        resurrect_summary = f"missing ({last})"
+        if tmux_alive:
+            issues.append("resurrect `last` symlink is missing")
+    else:
+        target = os.path.realpath(last)
+        if not os.path.exists(target):
+            resurrect_summary = f"BROKEN -> {os.path.basename(target)}"
+            issues.append(f"resurrect `last` symlink is broken ({os.path.basename(target)})")
+        else:
+            counts = save_section_counts(target)
+            age_s = max(0.0, now - os.path.getmtime(target))
+            healthy = save_is_structurally_healthy(counts)
+            cstr = (
+                f"panes={counts['pane']} windows={counts['window']} state={counts['state']}"
+                if counts
+                else "unreadable"
+            )
+            resurrect_summary = f"{os.path.basename(target)} ({format_age(age_s)} ago, {cstr})"
+            if not healthy:
+                issues.append(f"resurrect save {os.path.basename(target)} is degraded ({cstr})")
+            if tmux_alive and age_s > max_age_min * 60:
+                issues.append(
+                    f"resurrect save is stale ({format_age(age_s)} old > {int(max_age_min)}m)"
+                )
+
+    # 2. Manifest freshness
+    if not os.path.exists(LATEST):
+        manifest_summary = f"missing ({LATEST})"
+        if tmux_alive:
+            issues.append("agent manifest latest.json is missing")
+    else:
+        try:
+            with open(LATEST) as fh:
+                manifest = json.load(fh)
+            age_s = max(0.0, now - os.path.getmtime(LATEST))
+            manifest_summary = (
+                f"{format_age(age_s)} ago ({manifest.get('resolved', 0)}/"
+                f"{manifest.get('agent_panes', 0)} agents: "
+                f"{manifest.get('claude_panes', 0)} Claude, "
+                f"{manifest.get('codex_panes', 0)} Codex, "
+                f"{manifest.get('agy_panes', 0)} agy)"
+            )
+            if tmux_alive and age_s > max_age_min * 60:
+                issues.append(
+                    f"agent manifest is stale ({format_age(age_s)} old > {int(max_age_min)}m)"
+                )
+        except (OSError, json.JSONDecodeError) as exc:
+            manifest_summary = f"unreadable ({exc})"
+            issues.append(f"agent manifest unreadable: {exc}")
+
+    # 3. Live summary
+    live_summary = "tmux not running"
+    if tmux_alive:
+        records = detect()
+        resolved = sum(1 for r in records if r["session_id"])
+        counts = {a: sum(1 for r in records if r["agent"] == a) for a in AGENTS}
+        res_counts = {
+            a: sum(1 for r in records if r["agent"] == a and r["session_id"])
+            for a in AGENTS
+        }
+        live_summary = (
+            f"{resolved}/{len(records)} resolved "
+            f"({res_counts['claude']}/{counts['claude']} Claude, "
+            f"{res_counts['codex']}/{counts['codex']} Codex, "
+            f"{res_counts['agy']}/{counts['agy']} agy)"
+        )
+
+    # 4. Recent warnings from hook.log (last 7 days if timestamped, else last 3 lines)
+    recent_warnings: list[str] = []
+    if os.path.exists(HOOK_LOG):
+        cutoff_str = datetime.fromtimestamp(now - 7 * 86400).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            with open(HOOK_LOG, errors="replace") as fh:
+                for line in fh:
+                    if "WARNING" not in line:
+                        continue
+                    stripped = line.strip()
+                    if re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ", stripped):
+                        if stripped[:19] >= cutoff_str:
+                            recent_warnings.append(stripped)
+        except OSError:
+            pass
+
+    print(f"tmux:      {'running' if tmux_alive else 'not running'}")
+    print(f"resurrect: {resurrect_summary}")
+    print(f"manifest:  {manifest_summary}")
+    print(f"live:      {live_summary}")
+    if recent_warnings:
+        print(f"warnings (7d): {len(recent_warnings)}")
+        for line in recent_warnings[-5:]:
+            print(f"  {line}")
+    for issue in issues:
+        print(f"WARNING: {issue}")
+    return 1 if issues else 0
 
 
 def answer_prompts_cmd(argv: list[str]) -> int:
@@ -999,21 +1995,27 @@ def answer_prompts_cmd(argv: list[str]) -> int:
         elif arg == "--targets":
             targets = [t for t in (next(it, "") or "").split(",") if t]
     if choice not in ("summary", "full"):
-        print(f"[answer-prompts] invalid choice: {choice}")
+        log(f"[answer-prompts] invalid choice: {choice}")
         return 2
     if not targets:
         own_pane = os.environ.get("TMUX_PANE")
+        procs = all_procs()
+        claude_ttys = {info["tty"] for info in cli_masters(procs, "claude").values()}
         targets = [
             pane["pane_id"]
             for pane in tmux_panes()
-            if (VERSION_RE.match(pane["command"]) or pane["command"] == "claude")
+            if (
+                norm_tty(pane["tty"]) in claude_ttys
+                or VERSION_RE.match(pane["command"])
+                or pane["command"] == "claude"
+            )
             and pane["pane_id"] != own_pane
         ]
     if not targets:
-        print("[answer-prompts] no Claude panes found")
+        log("[answer-prompts] no Claude panes found")
         return 0
     answered = answer_resume_prompts(targets, choice, timeout)
-    print(
+    log(
         f"[answer-prompts] answered ({choice}) on "
         f"{len(answered)}/{len(targets)} watched panes"
     )
@@ -1028,6 +2030,8 @@ def main() -> int:
         return restore(dry="--dry-run" in sys.argv)
     if command == "list":
         return list_live()
+    if command == "status":
+        return status_cmd(sys.argv[2:])
     if command == "codex-hook":
         return codex_hook()
     if command == "answer-prompts":
@@ -1035,7 +2039,7 @@ def main() -> int:
     print(__doc__)
     print(
         f"usage: {os.path.basename(sys.argv[0])} "
-        "{snapshot|restore [--dry-run]|list|codex-hook|"
+        "{snapshot|restore [--dry-run]|list|status [--max-age-minutes N]|codex-hook|"
         "answer-prompts [--choice summary|full] [--timeout N] [--targets a,b]}"
     )
     return 2

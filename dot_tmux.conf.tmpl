@@ -1,6 +1,6 @@
-{{- $py := "/usr/bin/python3" -}}
+{{- $pyPath := "/usr/local/bin:/usr/bin:/bin" -}}
 {{- if eq .chezmoi.os "darwin" -}}
-{{- $py = "/opt/homebrew/bin/python3" -}}
+{{- $pyPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" -}}
 {{- end -}}
 # Prefix: C-a
 unbind C-b
@@ -40,12 +40,17 @@ set -g @plugin 'christoomey/vim-tmux-navigator'
 set -g @plugin 'tmux-plugins/tmux-resurrect'
 set -g @plugin 'tmux-plugins/tmux-continuum'
 set -g @continuum-restore 'on'
+{{- if eq .chezmoi.os "darwin" }}
+# Default `ps` strategy runs `ps -ao ppid,args` once per pane (~11s/pane at
+# 100+ panes on macOS -> >20m saves that truncate mid-write). `pgrep` is ~100x faster.
+set -g @resurrect-save-command-strategy 'pgrep'
+{{- end }}
 
-# Claude Code + Codex session persistence (layered on resurrect/continuum).
+# Claude Code + Codex + agy session persistence (layered on resurrect/continuum).
 # Snapshot every agent pane's exact session id in lockstep with each resurrect
 # save, then re-resume it after continuum rebuilds the layout on boot.
-set -g @resurrect-hook-post-save-all    '{{ $py }} {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions.py snapshot >> {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions/hook.log 2>&1'
-set -g @resurrect-hook-post-restore-all '{{ $py }} {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions.py restore >> {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions/hook.log 2>&1'
+set -g @resurrect-hook-post-save-all    'PATH="{{ $pyPath }}" python3 {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions.py snapshot >> {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions/hook.log 2>&1'
+set -g @resurrect-hook-post-restore-all 'PATH="{{ $pyPath }}" python3 {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions.py restore >> {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions/hook.log 2>&1'
 # Save the full resurrect layout; the post-save hook snapshots agent sessions.
 bind S run-shell '~/.tmux/plugins/tmux-resurrect/scripts/save.sh'
 
