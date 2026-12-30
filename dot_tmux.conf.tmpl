@@ -46,8 +46,9 @@ set -g @plugin 'tmux-plugins/tmux-yank'
 set -g @plugin 'christoomey/vim-tmux-navigator'
 set -g @plugin 'tmux-plugins/tmux-resurrect'
 set -g @plugin 'tmux-plugins/tmux-continuum'
-# Asleep-by-default restore on reboot (stages Arche brief + resume command without launching agents).
-set -g @continuum-restore 'on'
+# Disabled: Arche Planned Restore owns post-reboot restores (reads the saved snapshot
+# off disk before tmux starts so you choose Wake / Sleep / Put Away / Done first).
+set -g @continuum-restore 'off'
 {{- if eq .chezmoi.os "darwin" }}
 # Default `ps` strategy runs `ps -ao ppid,args` once per pane (~11s/pane at
 # 100+ panes on macOS -> >20m saves that truncate mid-write). `pgrep` is ~100x faster.
