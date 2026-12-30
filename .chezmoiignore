@@ -5,3 +5,6 @@ KEYBINDINGS.md
 .config/ghostty
 .config/alacritty
 {{ end }}
+{{ if stat (joinPath .chezmoi.homeDir "src/arche/engine/claude-sessions.py") }}
+.config/tmux/claude-sessions.py
+{{ end }}

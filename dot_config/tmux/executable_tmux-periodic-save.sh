@@ -12,6 +12,9 @@ export LC_CTYPE="${LC_CTYPE:-en_US.UTF-8}"
 SAVE_SCRIPT="$HOME/.tmux/plugins/tmux-resurrect/scripts/save.sh"
 LOCK_DIR="/tmp/tmux-periodic-save-${UID:-$(id -u)}.lock"
 
+# Pause periodic saves while a recovery snapshot is frozen.
+[ -f "$HOME/.local/share/tmux/SAVE_FROZEN" ] && exit 0
+
 # Nothing to save if no tmux server is running.
 tmux list-sessions >/dev/null 2>&1 || exit 0
 [ -x "$SAVE_SCRIPT" ] || exit 0

@@ -1,4 +1,5 @@
 #!/bin/bash
+PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 onedark_black="#282c34"
 onedark_blue="#61afef"
 onedark_yellow="#e5c07b"
@@ -70,8 +71,9 @@ date_format=$(get "@onedark_date_format" "%d/%m/%Y")
 
 existing_status_right=$(get "status-right")
 continuum_prefix=""
-if [[ "$existing_status_right" =~ (#\([^)]*continuum_save\.sh\)) ]]; then
-   continuum_prefix="${BASH_REMATCH[1]}"
+continuum_re='#\([^)]*continuum_save\.sh\)'
+if [[ "$existing_status_right" =~ $continuum_re ]]; then
+   continuum_prefix="${BASH_REMATCH[0]}"
 fi
 
 set "status-right" "${continuum_prefix}#[fg=$onedark_white,bg=$onedark_black,nounderscore,noitalics]${time_format}  ${date_format} #[fg=$onedark_visual_grey,bg=$onedark_black]#[fg=$onedark_visual_grey,bg=$onedark_visual_grey]#[fg=$onedark_white, bg=$onedark_visual_grey]${status_widgets} #[fg=$onedark_accent,bg=$onedark_visual_grey,nobold,nounderscore,noitalics]#[fg=$onedark_black,bg=$onedark_accent,bold] #h #[fg=$onedark_yellow, bg=$onedark_accent]#[fg=$onedark_red,bg=$onedark_yellow]"

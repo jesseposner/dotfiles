@@ -10,6 +10,8 @@ bind C-a send-prefix
 # Terminal
 set -g default-terminal "tmux-256color"
 set -as terminal-overrides ",alacritty:RGB,ghostty:RGB,xterm-ghostty:RGB"
+set -s extended-keys on
+set -as terminal-features 'xterm*:extkeys'
 
 # Clipboard over SSH (OSC 52 -> local Ghostty clipboard)
 set -g set-clipboard on
@@ -20,6 +22,11 @@ set -g mode-keys vi
 set -g escape-time 0
 set -g history-limit 50000
 set -g focus-events on
+{{- if eq .chezmoi.os "darwin" }}
+set-environment -g SSH_AUTH_SOCK "$HOME/.ssh/agent.sock"
+set-environment -g SSH_ASKPASS "$HOME/.local/bin/ssh-touchid-askpass"
+set-environment -g SSH_ASKPASS_REQUIRE "prefer"
+{{- end }}
 
 # Vi copy mode
 bind -T copy-mode-vi v send-keys -X begin-selection
@@ -39,6 +46,7 @@ set -g @plugin 'tmux-plugins/tmux-yank'
 set -g @plugin 'christoomey/vim-tmux-navigator'
 set -g @plugin 'tmux-plugins/tmux-resurrect'
 set -g @plugin 'tmux-plugins/tmux-continuum'
+# Asleep-by-default restore on reboot (stages Arche brief + resume command without launching agents).
 set -g @continuum-restore 'on'
 {{- if eq .chezmoi.os "darwin" }}
 # Default `ps` strategy runs `ps -ao ppid,args` once per pane (~11s/pane at
@@ -47,10 +55,9 @@ set -g @resurrect-save-command-strategy 'pgrep'
 {{- end }}
 
 # Claude Code + Codex + agy session persistence (layered on resurrect/continuum).
-# Snapshot every agent pane's exact session id in lockstep with each resurrect
-# save, then re-resume it after continuum rebuilds the layout on boot.
+# Snapshot preserves both awake and @agent_state=asleep panes; restore defaults to --mode sleep.
 set -g @resurrect-hook-post-save-all    'PATH="{{ $pyPath }}" python3 {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions.py snapshot >> {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions/hook.log 2>&1'
-set -g @resurrect-hook-post-restore-all 'PATH="{{ $pyPath }}" python3 {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions.py restore >> {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions/hook.log 2>&1'
+set -g @resurrect-hook-post-restore-all 'PATH="{{ $pyPath }}" AGENT_RESTORE_MODE=sleep python3 {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions.py restore --mode sleep >> {{ .chezmoi.homeDir }}/.config/tmux/claude-sessions/hook.log 2>&1'
 # Save the full resurrect layout; the post-save hook snapshots agent sessions.
 bind S run-shell '~/.tmux/plugins/tmux-resurrect/scripts/save.sh'
 

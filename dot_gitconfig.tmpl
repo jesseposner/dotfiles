@@ -9,6 +9,16 @@
 [core]
 	editor = nvim
 	pager = delta
+{{- if eq .chezmoi.os "darwin" }}
+	sshCommand = /opt/homebrew/bin/ssh
+{{- end }}
+[gpg]
+	format = ssh
+{{- if eq .chezmoi.os "darwin" }}
+[gpg "ssh"]
+	program = {{ .chezmoi.homeDir }}/.local/bin/git-ssh-sign
+	allowedSignersFile = ~/.ssh/allowed_signers
+{{- end }}
 [init]
 	defaultBranch = main
 [push]
@@ -22,10 +32,6 @@
 	navigate = true
 	syntax-theme = TwoDark
 	line-numbers = true
-{{- if ne .chezmoi.os "darwin" }}
-[gpg]
-	format = ssh
-{{- end }}
 [commit]
 	gpgsign = true
 [tag]

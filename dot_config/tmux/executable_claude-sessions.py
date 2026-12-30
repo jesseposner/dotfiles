@@ -77,6 +77,14 @@ LATEST = os.environ.get(
     os.environ.get("CLAUDE_SESSIONS_MANIFEST", os.path.join(STATE_DIR, "latest.json")),
 )
 HOOK_LOG = os.path.join(STATE_DIR, "hook.log")
+ARCHE_BRIEFS_PATH = os.environ.get(
+    "ARCHE_BRIEFS_PATH",
+    os.path.join(HOME, "Library", "Application Support", "Arche", "briefs.json"),
+)
+ARCHE_RESCUE_DIR = os.environ.get(
+    "ARCHE_RESCUE_DIR",
+    os.path.join(HOME, "src", "arche", "rescue"),
+)
 CLAUDE_DEFAULT_CONFIG_DIR = os.path.join(HOME, ".claude")
 CLAUDE_PROJECTS = os.path.join(CLAUDE_DEFAULT_CONFIG_DIR, "projects")
 CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
@@ -84,6 +92,9 @@ CODEX_SESSIONS = os.path.join(CODEX_HOME, "sessions")
 CODEX_LOCKS = os.path.join(CODEX_HOME, "thread-writer-locks")
 CODEX_STATE_DB = os.path.join(CODEX_HOME, "state_5.sqlite")
 CODEX_REGISTRY = os.path.join(STATE_DIR, "codex-registry.json")
+# A fresh Codex TUI creates its thread moments after the process starts, and the
+# thread id is a uuid7 that embeds its creation time.
+CODEX_BIRTH_WINDOW = (-2.0, 30.0)
 AGY_HOME = os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or os.path.join(
     HOME, ".gemini", "antigravity-cli"
 )
@@ -104,7 +115,20 @@ STAGGER_SECONDS = float(
         os.environ.get("CLAUDE_RESTORE_STAGGER", "0.4"),
     )
 )
+RESTORE_MODE = os.environ.get("AGENT_RESTORE_MODE", "sleep")
 MAX_SAVE_AGE_MINUTES = float(os.environ.get("AGENT_MAX_SAVE_AGE_MINUTES", "60"))
+
+SLEEP_PANE_OPTIONS = (
+    "@agent_state",
+    "@agent_kind",
+    "@agent_session_id",
+    "@agent_config_dir",
+    "@agent_codex_home",
+    "@agent_cwd",
+    "@agent_title",
+    "@agent_transcript_path",
+    "@agent_rescue_path",
+)
 
 # Claude Code >= 2.1.226 interposes an interactive "resume from summary or
 # full?" menu when resuming an old or large session; a restored pane blocks
@@ -197,6 +221,13 @@ def log(message: str) -> None:
     print(f"{stamp} {message}", flush=True)
 
 
+def tmux_cmd(*args: str) -> list[str]:
+    socket = os.environ.get("AGENT_TMUX_SOCKET") or os.environ.get("ARCHE_TMUX_SOCKET")
+    if socket:
+        return [TMUX, "-L", socket, *args]
+    return [TMUX, *args]
+
+
 def run(args: list[str]) -> str:
     try:
         return subprocess.run(args, capture_output=True, text=True).stdout
@@ -241,6 +272,31 @@ def atomic_json_write(path: str, value: object) -> None:
     with open(tmp, "w") as fh:
         json.dump(value, fh, indent=2)
     os.replace(tmp, path)
+
+
+# One failed read of Codex's database used to leave every Codex pane unresolved
+# without a word, so reads are retried and a final failure is reported.
+SQLITE_READ_DELAYS = (0.2, 0.5, 1.0)
+
+
+def read_sqlite(path: str, query: str, values: list[str] | tuple = ()) -> list[tuple]:
+    """Rows of a read-only query, or [] if the file is missing or stays unreadable."""
+    if not os.path.exists(path):
+        return []
+    for delay in (*SQLITE_READ_DELAYS, None):
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1.0)
+            return con.execute(query, values).fetchall()
+        except sqlite3.Error as error:
+            if delay is None or "no such" in str(error):
+                print(f"[detect] can't read {path}: {error}", file=sys.stderr)
+                return []
+            time.sleep(delay)
+        finally:
+            if con is not None:
+                con.close()
+    return []
 
 
 def open_sqlite_ro(path: str) -> sqlite3.Connection | None:
@@ -446,42 +502,86 @@ def env_session_ids(variable: str) -> dict[str, str]:
 
 
 def tmux_panes() -> list[dict]:
-    fmt = "\t".join(
-        "#{%s}" % field
-        for field in (
-            "session_name",
-            "window_index",
-            "window_name",
-            "pane_index",
-            "pane_id",
-            "pane_tty",
-            "pane_current_path",
-            "pane_current_command",
-            "pane_title",
-        )
+    fields_spec = (
+        "session_name",
+        "window_index",
+        "window_name",
+        "pane_index",
+        "pane_id",
+        "pane_tty",
+        "pane_current_path",
+        "pane_current_command",
+        "pane_title",
+        "@agent_state",
+        "@agent_kind",
+        "@agent_session_id",
+        "@agent_config_dir",
+        "@agent_codex_home",
+        "@agent_cwd",
+        "@agent_title",
+        "@agent_transcript_path",
+        "@agent_rescue_path",
     )
+    keys = (
+        "session",
+        "window_index",
+        "window_name",
+        "pane_index",
+        "pane_id",
+        "tty",
+        "cwd",
+        "command",
+        "title",
+        "agent_state",
+        "agent_kind",
+        "agent_session_id",
+        "agent_config_dir",
+        "agent_codex_home",
+        "agent_cwd",
+        "agent_title",
+        "agent_transcript_path",
+        "agent_rescue_path",
+    )
+    fmt = "\t".join("#{%s}" % field for field in fields_spec)
     panes = []
-    for line in run([TMUX, "list-panes", "-a", "-F", fmt]).splitlines():
-        fields = (line.split("\t") + [""] * 9)[:9]
-        panes.append(
-            dict(
-                zip(
-                    (
-                        "session",
-                        "window_index",
-                        "window_name",
-                        "pane_index",
-                        "pane_id",
-                        "tty",
-                        "cwd",
-                        "command",
-                        "title",
-                    ),
-                    fields,
-                )
-            )
-        )
+    for line in run(tmux_cmd("list-panes", "-a", "-F", fmt)).splitlines():
+        fields = (line.split("\t") + [""] * len(keys))[: len(keys)]
+        panes.append(dict(zip(keys, fields)))
     return panes
+
+
+def set_pane_sleep_metadata(
+    target: str,
+    record: dict,
+    rescue_path: str | None = None,
+    display_title: str | None = None,
+) -> None:
+    """Persist asleep agent identity on the tmux pane so periodic snapshots keep it."""
+    values = {
+        "@agent_state": "asleep",
+        "@agent_kind": str(record.get("agent") or ""),
+        "@agent_session_id": str(record.get("session_id") or ""),
+        "@agent_config_dir": str(record.get("config_dir") or ""),
+        "@agent_codex_home": str(record.get("codex_home") or ""),
+        "@agent_cwd": str(record.get("cwd") or ""),
+        "@agent_title": str(record.get("title") or ""),
+        "@agent_transcript_path": str(record.get("transcript_path") or ""),
+        "@agent_rescue_path": str(rescue_path or record.get("rescue_path") or ""),
+    }
+    for opt, val in values.items():
+        if val:
+            subprocess.run(tmux_cmd("set-option", "-pq", "-t", target, opt, val))
+        else:
+            subprocess.run(tmux_cmd("set-option", "-puq", "-t", target, opt))
+    raw_title = (display_title or record.get("title") or record.get("agent") or "agent").strip()
+    clean_title = re.sub(r"^[💤⚠✳⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s]+", "", raw_title).strip() or raw_title
+    prefix = "⚠ " if rescue_path else "💤 "
+    subprocess.run(tmux_cmd("select-pane", "-t", target, "-T", f"{prefix}{clean_title[:48]}"))
+
+
+def clear_pane_sleep_metadata(target: str) -> None:
+    for opt in SLEEP_PANE_OPTIONS:
+        subprocess.run(tmux_cmd("set-option", "-puq", "-t", target, opt))
 
 
 def pane_record(
@@ -493,6 +593,9 @@ def pane_record(
     config_dir: str | None = None,
     cwd: str | None = None,
     title: str | None = None,
+    state: str = "awake",
+    codex_home: str | None = None,
+    rescue_path: str | None = None,
 ) -> dict:
     record: dict[str, object] = {
         "agent": agent,
@@ -505,11 +608,16 @@ def pane_record(
         "title": title if title is not None else pane["title"],
         "session_id": session_id,
         "method": method,
+        "state": state,
     }
     if transcript_path:
         record["transcript_path"] = transcript_path
     if config_dir and norm_path(config_dir) != norm_path(CLAUDE_DEFAULT_CONFIG_DIR):
         record["config_dir"] = config_dir
+    if codex_home and norm_path(codex_home) != norm_path(CODEX_HOME):
+        record["codex_home"] = codex_home
+    if rescue_path:
+        record["rescue_path"] = rescue_path
     return record
 
 
@@ -740,42 +848,60 @@ def is_codex_subagent_source(source: object) -> bool:
     return False
 
 
+def codex_state_db(home: str | None = None) -> str:
+    if home is None or norm_path(home) == norm_path(CODEX_HOME):
+        return CODEX_STATE_DB
+    return os.path.join(home, "state_5.sqlite")
+
+
+def codex_process_homes(pids: list[str]) -> dict[str, str]:
+    """pid -> CODEX_HOME for Codex processes running against a non-default home."""
+    if not pids:
+        return {}
+    env = scan_process_env(("CODEX_HOME",))["CODEX_HOME"]
+    return {
+        pid: env[pid]
+        for pid in pids
+        if pid in env and norm_path(env[pid]) != norm_path(CODEX_HOME)
+    }
+
+
+def codex_lock_id(path: str, homes: list[str]) -> str | None:
+    """Thread id when `path` is a thread-writer lock in one of `homes`."""
+    if not path.endswith(".lock"):
+        return None
+    parent, name = os.path.split(path)
+    if norm_path(parent) not in {
+        norm_path(os.path.join(home, "thread-writer-locks")) for home in homes
+    }:
+        return None
+    return name[:-5] if UUID_PATTERN.match(name[:-5]) else None
+
+
 def load_codex_state_threads(
     thread_ids: set[str] | None = None,
+    home: str | None = None,
 ) -> dict[str, dict]:
-    """Read thread metadata from ~/.codex/state_5.sqlite (fail-open)."""
-    con = open_sqlite_ro(CODEX_STATE_DB)
-    if con is None:
-        return {}
+    """Read thread metadata from a Codex home's state_5.sqlite (fail-open)."""
+    query = "SELECT id, cwd, rollout_path, source, archived FROM threads"
+    ids: list[str] = []
+    if thread_ids is not None:
+        ids = [tid for tid in thread_ids if UUID_PATTERN.match(tid)]
+        if not ids:
+            return {}
+        query += f" WHERE id IN ({','.join('?' for _ in ids)})"
     threads: dict[str, dict] = {}
-    try:
-        cur = con.cursor()
-        if thread_ids is not None:
-            ids = [tid for tid in thread_ids if UUID_PATTERN.match(tid)]
-            if not ids:
-                return {}
-            placeholders = ",".join("?" for _ in ids)
-            rows = cur.execute(
-                f"SELECT id, cwd, rollout_path, source, archived FROM threads WHERE id IN ({placeholders})",
-                ids,
-            ).fetchall()
-        else:
-            rows = cur.execute(
-                "SELECT id, cwd, rollout_path, source, archived FROM threads"
-            ).fetchall()
-        for tid, cwd, rollout_path, source, archived in rows:
-            if isinstance(tid, str):
-                threads[tid] = {
-                    "id": tid,
-                    "cwd": cwd or "",
-                    "rollout_path": rollout_path or "",
-                    "source": source,
-                    "archived": int(archived or 0),
-                }
-    except sqlite3.Error:
-        return {}
-    finally:
-        con.close()
+    for tid, cwd, rollout_path, source, archived in read_sqlite(
+        codex_state_db(home), query, ids
+    ):
+        if isinstance(tid, str):
+            threads[tid] = {
+                "id": tid,
+                "cwd": cwd or "",
+                "rollout_path": rollout_path or "",
+                "source": source,
+                "archived": int(archived or 0),
+            }
     return threads
 
 
@@ -783,6 +909,7 @@ def codex_transcript_path(
     session_id: str | None,
     hint: str | None = None,
     state_threads: dict[str, dict] | None = None,
+    home: str | None = None,
 ) -> str | None:
     if not session_id or not UUID_PATTERN.match(session_id):
         return None
@@ -791,15 +918,20 @@ def codex_transcript_path(
     thread = (
         state_threads.get(session_id)
         if state_threads is not None
-        else load_codex_state_threads({session_id}).get(session_id)
+        else load_codex_state_threads({session_id}, home).get(session_id)
     )
     if thread:
         rollout = thread.get("rollout_path")
         if rollout and os.path.exists(rollout):
             return rollout
+    sessions_dir = (
+        CODEX_SESSIONS
+        if home is None or norm_path(home) == norm_path(CODEX_HOME)
+        else os.path.join(home, "sessions")
+    )
     for pattern in (f"*{session_id}.jsonl", f"*{session_id}_*.jsonl"):
         matches = glob.glob(
-            os.path.join(CODEX_SESSIONS, "**", pattern),
+            os.path.join(sessions_dir, "**", pattern),
             recursive=True,
         )
         if matches:
@@ -811,17 +943,18 @@ def codex_session_resumable(
     session_id: str | None,
     hint: str | None = None,
     state_threads: dict[str, dict] | None = None,
+    home: str | None = None,
 ) -> tuple[bool, str | None]:
     """Return (is_resumable, transcript_file_or_None)."""
     if not session_id or not UUID_PATTERN.match(session_id):
         return False, None
-    path = codex_transcript_path(session_id, hint, state_threads)
+    path = codex_transcript_path(session_id, hint, state_threads, home=home)
     if path:
         return True, path
     thread = (
         state_threads.get(session_id)
         if state_threads is not None
-        else load_codex_state_threads({session_id}).get(session_id)
+        else load_codex_state_threads({session_id}, home).get(session_id)
     )
     if thread and thread.get("archived", 0) == 0:
         return True, None
@@ -844,12 +977,19 @@ def read_codex_session_meta(path: str) -> dict | None:
 
 
 def codex_lsof_candidates(
-    open_paths: list[str], state_threads: dict[str, dict]
+    open_paths: list[str],
+    state_threads: dict[str, dict],
+    home: str = CODEX_HOME,
 ) -> list[dict]:
     """Return top-level Codex sessions currently held open by a master process."""
     candidates: dict[str, dict] = {}
-    lock_prefix = CODEX_LOCKS + os.sep
-    sessions_prefix = CODEX_SESSIONS + os.sep
+    default_home = norm_path(home) == norm_path(CODEX_HOME)
+    lock_prefix = (
+        CODEX_LOCKS if default_home else os.path.join(home, "thread-writer-locks")
+    ) + os.sep
+    sessions_prefix = (
+        CODEX_SESSIONS if default_home else os.path.join(home, "sessions")
+    ) + os.sep
     for path in open_paths:
         if (
             path.startswith(sessions_prefix)
@@ -885,7 +1025,7 @@ def codex_lsof_candidates(
                 }
             else:
                 # Fallback when state_5.sqlite isn't present (for example in isolated tests).
-                tpath = codex_transcript_path(tid, state_threads={})
+                tpath = codex_transcript_path(tid, state_threads={}, home=home)
                 if tpath:
                     payload = read_codex_session_meta(tpath)
                     if payload and not is_codex_subagent_source(payload.get("source")):
@@ -898,9 +1038,12 @@ def codex_lsof_candidates(
 
 
 def codex_lsof_session(
-    open_paths: list[str], cwd: str, state_threads: dict[str, dict]
+    open_paths: list[str],
+    cwd: str,
+    state_threads: dict[str, dict],
+    home: str = CODEX_HOME,
 ) -> dict | None:
-    candidates = codex_lsof_candidates(open_paths, state_threads)
+    candidates = codex_lsof_candidates(open_paths, state_threads, home)
     target_cwd = norm_path(cwd)
     cwd_matches = [
         candidate
@@ -913,6 +1056,84 @@ def codex_lsof_session(
         return candidates[0]
     # Multiple top-level sessions are ambiguous; unresolved is safer than wrong.
     return None
+
+
+def uuid7_seconds(session_id: str) -> float:
+    return int(session_id.replace("-", "")[:12], 16) / 1000
+
+
+def process_start_times(pids: list[str]) -> dict[str, float]:
+    """pid -> start time (epoch seconds)."""
+    if not pids:
+        return {}
+    starts: dict[str, float] = {}
+    out = run(["env", "LC_ALL=C", "ps", "-o", "pid=,lstart=", "-p", ",".join(pids)])
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 6:
+            continue
+        try:
+            starts[parts[0]] = time.mktime(
+                time.strptime(" ".join(parts[1:6]), "%a %b %d %H:%M:%S %Y")
+            )
+        except (ValueError, OverflowError):
+            continue
+    if not starts:
+        print("[detect] ps gave no start times for Codex panes", file=sys.stderr)
+    return starts
+
+
+def load_codex_named_threads(home: str | None = None) -> list[dict]:
+    """Live top-level threads that carry a name (fail-open on older schemas)."""
+    rows = read_sqlite(
+        codex_state_db(home),
+        "SELECT id, cwd, rollout_path, source, name FROM threads "
+        "WHERE archived = 0 AND name IS NOT NULL AND name != ''",
+    )
+    return [
+        {"id": tid, "cwd": cwd or "", "rollout_path": rollout or "", "name": name}
+        for tid, cwd, rollout, source, name in rows
+        if isinstance(tid, str)
+        and UUID_PATTERN.match(tid)
+        and not is_codex_subagent_source(source)
+    ]
+
+
+def codex_title_names_thread(pane_title: str, name: str) -> bool:
+    """True when a Codex pane title ("<spinner> <name> | <dir>") shows `name`."""
+    shown = re.sub(r"^[^\w]+", "", pane_title.rsplit(" | ", 1)[0]).strip()
+    wanted = re.sub(r"^[^\w]+", "", name).strip()
+    if not shown or not wanted:
+        return False
+    if shown.endswith("…"):
+        stem = shown[:-1].rstrip()
+        return len(stem) >= 8 and wanted.startswith(stem)
+    return shown == wanted
+
+
+def codex_birth_session(
+    pane: dict, started: float | None, threads: list[dict], claimed: set[str]
+) -> dict | None:
+    """The thread this pane's process created at startup, if it still shows it.
+
+    Birth time alone would be wrong after /new or /resume inside the TUI, and a
+    title alone is often generic ("Respond to greeting"), so both must agree and
+    exactly one thread may qualify.
+    """
+    if started is None:
+        return None
+    low, high = CODEX_BIRTH_WINDOW
+    cwd = norm_path(pane["cwd"])
+    matches = [
+        thread
+        for thread in threads
+        if low <= uuid7_seconds(thread["id"]) - started <= high
+        and norm_path(thread["cwd"]) == cwd
+        and codex_title_names_thread(pane["title"], thread["name"])
+    ]
+    if len(matches) != 1 or matches[0]["id"] in claimed:
+        return None
+    return matches[0]
 
 
 def codex_registry_session(
@@ -961,23 +1182,26 @@ def detect_codex(
     master_pids = [m["pid"] for _, m in matched_panes if m is not None]
     lsof_pids = list(dict.fromkeys(master_pids + sorted(daemons)))
     open_by_pid = batch_lsof(lsof_pids)
+    home_by_pid = codex_process_homes(master_pids)
+    homes = list(dict.fromkeys([CODEX_HOME, *home_by_pid.values()]))
 
     # Gather all candidate thread IDs so state_5.sqlite is queried at most once.
     candidate_ids: set[str] = set()
-    lock_prefix = CODEX_LOCKS + os.sep
     for paths in open_by_pid.values():
         for path in paths:
-            if path.startswith(lock_prefix) and path.endswith(".lock"):
-                tid = os.path.basename(path)[:-5]
-                if UUID_PATTERN.match(tid):
-                    candidate_ids.add(tid)
+            tid = codex_lock_id(path, homes)
+            if tid:
+                candidate_ids.add(tid)
     for pane, master in matched_panes:
         if master and master["argv_id"]:
             candidate_ids.add(master["argv_id"])
         entry = registry.get(pane["pane_id"])
         if isinstance(entry, dict) and isinstance(entry.get("session_id"), str):
             candidate_ids.add(entry["session_id"])
-    state_threads = load_codex_state_threads(candidate_ids) if candidate_ids else {}
+    state_threads: dict[str, dict] = {}
+    if candidate_ids:
+        for home in homes:
+            state_threads.update(load_codex_state_threads(candidate_ids, home))
 
     records: list[dict] = []
     unresolved_indices: list[int] = []
@@ -987,6 +1211,7 @@ def detect_codex(
         session_id: str | None = None
         transcript: str | None = None
         method = "unresolved"
+        home = home_by_pid.get(master["pid"], CODEX_HOME) if master else CODEX_HOME
 
         if master:
             registered = codex_registry_session(pane, master, registry, state_threads)
@@ -996,7 +1221,7 @@ def detect_codex(
                 method = "hook"
             else:
                 opened = codex_lsof_session(
-                    open_by_pid.get(master["pid"], []), pane["cwd"], state_threads
+                    open_by_pid.get(master["pid"], []), pane["cwd"], state_threads, home
                 )
                 if opened:
                     session_id = opened["session_id"]
@@ -1005,7 +1230,7 @@ def detect_codex(
                 elif master["argv_id"]:
                     session_id = master["argv_id"]
                     transcript = codex_transcript_path(
-                        session_id, state_threads=state_threads
+                        session_id, state_threads=state_threads, home=home
                     )
                     method = "argv"
 
@@ -1013,7 +1238,40 @@ def detect_codex(
             claimed_ids.add(session_id)
         else:
             unresolved_indices.append(len(records))
-        records.append(pane_record(pane, "codex", session_id, method, transcript))
+        record = pane_record(pane, "codex", session_id, method, transcript)
+        if norm_path(home) != norm_path(CODEX_HOME):
+            record["codex_home"] = home
+        records.append(record)
+
+    # Pass 1b: threads created by the pane's own process at startup. Stronger than
+    # the CWD bijection below, and it still works when many panes share a CWD or
+    # the daemon has unloaded an idle thread.
+    if unresolved_indices:
+        starts = process_start_times(
+            [matched_panes[i][1]["pid"] for i in unresolved_indices if matched_panes[i][1]]
+        )
+        named_by_home: dict[str, list[dict]] = {}
+        still_unresolved: list[int] = []
+        for idx in unresolved_indices:
+            pane, master = matched_panes[idx]
+            home = records[idx].get("codex_home", CODEX_HOME)
+            if home not in named_by_home:
+                named_by_home[home] = load_codex_named_threads(home)
+            thread = codex_birth_session(
+                pane,
+                starts.get(master["pid"]) if master else None,
+                named_by_home[home],
+                claimed_ids,
+            )
+            if thread is None:
+                still_unresolved.append(idx)
+                continue
+            claimed_ids.add(thread["id"])
+            records[idx]["session_id"] = thread["id"]
+            records[idx]["method"] = "birth+title"
+            if os.path.exists(thread["rollout_path"]):
+                records[idx]["transcript_path"] = thread["rollout_path"]
+        unresolved_indices = still_unresolved
 
     # Pass 2: exact 1-to-1 CWD bijection against live top-level daemon locks.
     # Only fills unresolved panes when a CWD has exactly 1 unresolved Codex pane
@@ -1022,9 +1280,9 @@ def detect_codex(
         daemon_locked: dict[str, dict] = {}
         for dpid in daemons:
             for path in open_by_pid.get(dpid, []):
-                if path.startswith(lock_prefix) and path.endswith(".lock"):
-                    tid = os.path.basename(path)[:-5]
-                    if tid in claimed_ids or tid in daemon_locked or not UUID_PATTERN.match(tid):
+                tid = codex_lock_id(path, homes)
+                if tid:
+                    if tid in claimed_ids or tid in daemon_locked:
                         continue
                     thread = state_threads.get(tid)
                     if not thread:
@@ -1054,7 +1312,10 @@ def detect_codex(
             rec["session_id"] = thread["id"]
             rec["method"] = "daemon-lock"
             tpath = codex_transcript_path(
-                thread["id"], thread.get("rollout_path"), state_threads=state_threads
+                thread["id"],
+                thread.get("rollout_path"),
+                state_threads=state_threads,
+                home=rec.get("codex_home"),
             )
             if tpath:
                 rec["transcript_path"] = tpath
@@ -1089,7 +1350,7 @@ def codex_hook() -> int:
     masters = cli_masters(procs, "codex")
     master_pid = find_ancestor_master(str(os.getppid()), procs, masters)
     if master_pid is None:
-        pane_tty = run([TMUX, "display-message", "-p", "-t", pane_id, "#{pane_tty}"]).strip()
+        pane_tty = run(tmux_cmd("display-message", "-p", "-t", pane_id, "#{pane_tty}")).strip()
         normalized = norm_tty(pane_tty)
         master_pid = next(
             (pid for pid, info in masters.items() if info["tty"] == normalized),
@@ -1266,16 +1527,57 @@ def detect_agy(
     return records
 
 
-def detect() -> list[dict]:
-    """Return one record per Claude, Codex, or agy tmux pane."""
+def detect_asleep(
+    panes: list[dict],
+    live_pane_ids: set[str],
+    clear_woken: bool = False,
+) -> list[dict]:
+    """Preserve asleep agent panes persisted via @agent_* tmux pane user options."""
+    records: list[dict] = []
+    for pane in panes:
+        if pane.get("agent_state") != "asleep":
+            continue
+        if pane["pane_id"] in live_pane_ids:
+            if clear_woken:
+                clear_pane_sleep_metadata(pane["pane_id"])
+            continue
+        agent = pane.get("agent_kind") or ""
+        if agent not in AGENTS:
+            continue
+        session_id = pane.get("agent_session_id") or None
+        if session_id and not UUID_PATTERN.match(session_id):
+            session_id = None
+        records.append(
+            pane_record(
+                pane,
+                agent,
+                session_id,
+                "asleep",
+                transcript_path=pane.get("agent_transcript_path") or None,
+                config_dir=pane.get("agent_config_dir") or None,
+                cwd=pane.get("agent_cwd") or pane["cwd"],
+                title=pane.get("agent_title") or pane["title"],
+                state="asleep",
+                codex_home=pane.get("agent_codex_home") or None,
+                rescue_path=pane.get("agent_rescue_path") or None,
+            )
+        )
+    return records
+
+
+def detect(clear_woken: bool = False) -> list[dict]:
+    """Return one record per live or asleep Claude, Codex, or agy tmux pane."""
     procs = all_procs()
     panes = tmux_panes()
     # One shared env scan is only triggered lazily if needed by Claude or agy.
-    records = (
+    live_records = (
         detect_claude(panes, procs)
         + detect_codex(panes, procs)
         + detect_agy(panes, procs)
     )
+    live_pane_ids = {rec["pane_id"] for rec in live_records}
+    asleep_records = detect_asleep(panes, live_pane_ids, clear_woken=clear_woken)
+    records = live_records + asleep_records
     return sorted(
         records,
         key=lambda record: (
@@ -1294,7 +1596,7 @@ def resurrect_dir_path() -> str:
     override = os.environ.get("AGENT_RESURRECT_DIR")
     if override:
         return override
-    configured = run([TMUX, "show-option", "-gqv", "@resurrect-dir"]).strip()
+    configured = run(tmux_cmd("show-option", "-gqv", "@resurrect-dir")).strip()
     if configured:
         return os.path.expandvars(os.path.expanduser(configured))
     legacy = os.path.join(HOME, ".tmux", "resurrect")
@@ -1405,13 +1707,12 @@ def check_resurrect_save(live_agent_panes: int = 0) -> None:
 
     log(f"[save-check] WARNING: {problem}")
     subprocess.run(
-        [
-            TMUX,
+        tmux_cmd(
             "display-message",
             "-d",
             "15000",
             f"⚠ claude-sessions: {problem}",
-        ]
+        )
     )
 
 
@@ -1441,7 +1742,7 @@ def capture_windows() -> list[dict]:
         )
     )
     windows = []
-    for line in run([TMUX, "list-windows", "-a", "-F", fmt]).splitlines():
+    for line in run(tmux_cmd("list-windows", "-a", "-F", fmt)).splitlines():
         fields = (line.split("\t") + [""] * 5)[:5]
         windows.append(
             dict(
@@ -1455,8 +1756,10 @@ def capture_windows() -> list[dict]:
 
 
 def snapshot_locked() -> int:
-    records = detect()
+    records = detect(clear_woken=True)
     resolved = [record for record in records if record["session_id"]]
+    asleep_count = sum(1 for record in records if record.get("state") == "asleep")
+    awake_count = len(records) - asleep_count
     agent_counts = {
         agent: sum(1 for record in records if record["agent"] == agent)
         for agent in AGENTS
@@ -1470,6 +1773,8 @@ def snapshot_locked() -> int:
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "host": os.uname().nodename,
         "agent_panes": len(records),
+        "awake_panes": awake_count,
+        "asleep_panes": asleep_count,
         "claude_panes": agent_counts["claude"],
         "codex_panes": agent_counts["codex"],
         "agy_panes": agent_counts["agy"],
@@ -1493,8 +1798,9 @@ def snapshot_locked() -> int:
             pass
 
     unresolved = len(records) - len(resolved)
+    state_note = f" [{awake_count} awake, {asleep_count} asleep]" if asleep_count else ""
     message = (
-        f"[snapshot] {len(resolved)}/{len(records)} agent panes resolved "
+        f"[snapshot] {len(resolved)}/{len(records)} agent panes resolved{state_note} "
         f"({resolved_counts['claude']}/{agent_counts['claude']} Claude, "
         f"{resolved_counts['codex']}/{agent_counts['codex']} Codex, "
         f"{resolved_counts['agy']}/{agent_counts['agy']} agy) -> {LATEST}"
@@ -1512,14 +1818,13 @@ def snapshot_locked() -> int:
 def pane_state(target: str) -> tuple[str, str] | None:
     """Return (current_command, current_path) for a live pane, or None if absent."""
     result = subprocess.run(
-        [
-            TMUX,
+        tmux_cmd(
             "display-message",
             "-p",
             "-t",
             target,
             "#{pane_current_command}\t#{pane_current_path}",
-        ],
+        ),
         capture_output=True,
         text=True,
     )
@@ -1548,7 +1853,7 @@ def find_target(record: dict) -> str | None:
     if pane_state(primary) is not None:
         return primary
     fmt = "#{session_name}\t#{window_name}\t#{pane_index}\t#{session_name}:#{window_index}.#{pane_index}"
-    for line in run([TMUX, "list-panes", "-a", "-F", fmt]).splitlines():
+    for line in run(tmux_cmd("list-panes", "-a", "-F", fmt)).splitlines():
         session, window_name, pane_index, address = (line.split("\t") + [""] * 4)[:4]
         if (
             session == record["session"]
@@ -1594,7 +1899,10 @@ def transcript_for(
         )
     if agent == "codex":
         resumable, path = codex_session_resumable(
-            session_id, record.get("transcript_path"), state_threads=codex_state
+            session_id,
+            record.get("transcript_path"),
+            state_threads=codex_state,
+            home=record.get("codex_home"),
         )
         return path or (f"sqlite:{session_id}" if resumable else None)
     if agent == "agy":
@@ -1612,7 +1920,11 @@ def restore_command_for(
             cmd = f"env CLAUDE_CONFIG_DIR={shlex.quote(config_dir)} {cmd}"
         return cmd
     if agent == "codex":
-        return f"codex resume {shlex.quote(session_id)}" if has_transcript and session_id else "codex"
+        cmd = f"codex resume {shlex.quote(session_id)}" if has_transcript and session_id else "codex"
+        home = record.get("codex_home")
+        if home and norm_path(home) != norm_path(CODEX_HOME):
+            cmd = f"env CODEX_HOME={shlex.quote(home)} {cmd}"
+        return cmd
     if agent == "agy":
         return f"agy --conversation={shlex.quote(session_id)}" if has_transcript and session_id else "agy"
     return ""
@@ -1623,6 +1935,164 @@ def claude_screen_looks_ready(screen: str) -> bool:
         return False
     lower = screen.lower()
     return ("❯" in screen) and any(marker in lower for marker in CLAUDE_READY_MARKERS)
+
+
+def load_arche_briefs(path: str | None = None) -> dict[str, dict]:
+    briefs_path = path or os.environ.get("ARCHE_BRIEFS_PATH") or ARCHE_BRIEFS_PATH
+    try:
+        with open(briefs_path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if isinstance(raw, dict) and isinstance(raw.get("briefs"), dict):
+        return raw["briefs"]
+    return raw if isinstance(raw, dict) else {}
+
+
+def find_rescue_file(
+    session_id: str | None, rescue_dir: str | None = None
+) -> str | None:
+    if not session_id or len(session_id) < 8:
+        return None
+    base = rescue_dir or os.environ.get("ARCHE_RESCUE_DIR") or ARCHE_RESCUE_DIR
+    if not os.path.isdir(base):
+        return None
+    prefix = session_id[:8].lower()
+    matches = sorted(glob.glob(os.path.join(base, f"*{prefix}*.txt")))
+    return matches[0] if matches else None
+
+
+def short_home(path: str) -> str:
+    if path.startswith(HOME + os.sep):
+        return "~" + path[len(HOME) :]
+    return path
+
+
+def wrap_card_line(prefix: str, text: str, width: int = 72) -> list[str]:
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return []
+    avail = max(24, width - len(prefix))
+    lines: list[str] = []
+    words = cleaned.split(" ")
+    cur = ""
+    for word in words:
+        if not cur:
+            cur = word
+        elif len(cur) + 1 + len(word) <= avail:
+            cur += " " + word
+        else:
+            lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    indent = " " * len(prefix)
+    return [f"{prefix}{lines[0]}"] + [f"{indent}{ln}" for ln in lines[1:3]]
+
+
+def format_sleep_card(
+    record: dict,
+    brief: dict | None,
+    target: str,
+    has_transcript: bool,
+    rescue_path: str | None,
+) -> str:
+    agent = record.get("agent", "claude")
+    sid = record.get("session_id") or ""
+    sid_short = sid[:8] if sid else "unresolved"
+    cwd = short_home(str(record.get("cwd") or ""))
+    title = (
+        (brief.get("name") if isinstance(brief, dict) else None)
+        or record.get("title")
+        or agent
+    )
+    area = brief.get("area") if isinstance(brief, dict) else None
+    weight = brief.get("weight") if isinstance(brief, dict) else None
+
+    meta_parts = [f"{agent}", f"({target})", sid_short]
+    if area:
+        meta_parts.append(str(area))
+    if weight is not None:
+        meta_parts.append(f"w={weight}")
+    meta = " · ".join(meta_parts)
+
+    if not has_transcript:
+        color = "\033[1;33m"  # bold yellow
+        badge = "⚠ RESCUE ONLY (transcript purged)"
+    else:
+        color = "\033[1;36m"  # bold cyan
+        badge = "💤 ASLEEP"
+    reset = "\033[0m"
+    dim = "\033[2m"
+
+    out = [f"{color}╭─ {badge} · {meta}{reset}"]
+    out.append(f"{color}│{reset} \033[1m{title[:74]}{reset}")
+    if isinstance(brief, dict):
+        if brief.get("state"):
+            for ln in wrap_card_line("State: ", str(brief["state"])):
+                out.append(f"{color}│{reset} {ln}")
+        if brief.get("next"):
+            for ln in wrap_card_line("Next:  ", str(brief["next"])):
+                out.append(f"{color}│{reset} {ln}")
+        if brief.get("cost") and (weight or 0) >= 2:
+            for ln in wrap_card_line("Cost:  ", str(brief["cost"])):
+                out.append(f"{color}│{reset} {dim}{ln}{reset}")
+        if brief.get("maybeHandled"):
+            out.append(f"{color}│{reset} {dim}Note:  Arche flagged this as possibly handled/done.{reset}")
+    out.append(f"{color}│{reset} {dim}Dir:   {cwd}{reset}")
+    if has_transcript:
+        out.append(f"{color}╰─ Press Enter to wake (saved ✓) · Ctrl-C to stay in shell{reset}")
+    elif rescue_path:
+        out.append(f"{color}│{reset} Rescue: {short_home(rescue_path)}")
+        out.append(f"{color}╰─ Press Enter to read rescue capture (blank agent NOT staged){reset}")
+    else:
+        out.append(f"{color}╰─ Transcript missing on disk — blank agent NOT staged{reset}")
+    return "\n".join(out)
+
+
+def sleep_command_for(
+    record: dict,
+    agent: str,
+    session_id: str | None,
+    has_transcript: bool,
+    current_path: str,
+    rescue_path: str | None,
+) -> str:
+    """Build the command staged on the prompt in asleep mode (never launches blank agent on missing transcript)."""
+    cwd = record.get("cwd") or current_path
+    if has_transcript and session_id:
+        cmd = restore_command_for(record, agent, session_id, True)
+        if cwd and current_path != cwd:
+            cmd = f"cd {shlex.quote(cwd)} && {cmd}"
+        return cmd
+    if rescue_path:
+        return f"less {shlex.quote(rescue_path)}"
+    sid_note = session_id[:8] if session_id else "unknown"
+    return f"# missing {agent} transcript ({sid_note}); inspect {shlex.quote(cwd)}"
+
+
+def stage_sleep_pane(
+    target: str,
+    pane_tty: str,
+    card: str,
+    command: str,
+) -> None:
+    """Print brief card directly to pane TTY (zero shell history noise), redraw prompt, and stage command without Enter."""
+    wrote_tty = False
+    if pane_tty and os.path.exists(pane_tty):
+        try:
+            with open(pane_tty, "w", encoding="utf-8", errors="replace") as tty_fh:
+                tty_fh.write("\033[2J\033[H" + card.replace("\n", "\r\n") + "\r\n")
+                tty_fh.flush()
+            wrote_tty = True
+        except OSError:
+            wrote_tty = False
+    if wrote_tty:
+        # Empty Enter asks the shell to draw a clean prompt directly under the card
+        # without adding any command to shell history.
+        subprocess.run(tmux_cmd("send-keys", "-t", target, "Enter"))
+        time.sleep(0.06)
+    subprocess.run(tmux_cmd("send-keys", "-t", target, "-l", "--", command))
 
 
 def answer_resume_prompts(
@@ -1644,7 +2114,7 @@ def answer_resume_prompts(
     while pending and time.monotonic() < deadline:
         for target in list(pending):
             result = subprocess.run(
-                [TMUX, "capture-pane", "-p", "-t", target],
+                tmux_cmd("capture-pane", "-p", "-t", target),
                 capture_output=True,
                 text=True,
             )
@@ -1654,18 +2124,17 @@ def answer_resume_prompts(
             screen = result.stdout
             if all(marker in screen for marker in RESUME_PROMPT_MARKERS):
                 keys = ["Down", "Enter"] if choice == "full" else ["Enter"]
-                subprocess.run([TMUX, "send-keys", "-t", target, *keys])
+                subprocess.run(tmux_cmd("send-keys", "-t", target, *keys))
                 answered.append(target)
                 del pending[target]
                 where = run(
-                    [
-                        TMUX,
+                    tmux_cmd(
                         "display-message",
                         "-p",
                         "-t",
                         target,
                         "#{session_name}:#{window_index} #{window_name} — #{pane_title}",
-                    ]
+                    )
                 ).strip()
                 log(f"[answer-prompts] {choice}: {target} {where[:90]}")
             elif claude_screen_looks_ready(screen):
@@ -1688,11 +2157,24 @@ def live_agent_ttys(procs: dict[str, tuple[str, str, str]]) -> set[str]:
     return ttys
 
 
-def restore(dry: bool = False) -> int:
-    if not os.path.exists(LATEST):
-        log(f"[restore] no manifest at {LATEST}; nothing to do")
+def restore(
+    dry: bool = False,
+    mode: str | None = None,
+    only_targets: set[str] | None = None,
+) -> int:
+    effective_mode = (mode or os.environ.get("AGENT_RESTORE_MODE") or RESTORE_MODE).lower()
+    if effective_mode not in ("sleep", "awake"):
+        log(f"[restore] invalid mode '{effective_mode}' (expected sleep or awake)")
+        return 2
+    manifest_path = (
+        os.environ.get("AGENT_SESSIONS_MANIFEST")
+        or os.environ.get("CLAUDE_SESSIONS_MANIFEST")
+        or LATEST
+    )
+    if not os.path.exists(manifest_path):
+        log(f"[restore] no manifest at {manifest_path}; nothing to do")
         return 0
-    with open(LATEST) as fh:
+    with open(manifest_path) as fh:
         manifest = json.load(fh)
     panes = manifest.get("panes", [])
     if not panes:
@@ -1701,7 +2183,8 @@ def restore(dry: bool = False) -> int:
 
     if not dry:
         try:
-            shutil.copy(LATEST, os.path.join(STATE_DIR, "restored-from.json"))
+            os.makedirs(STATE_DIR, exist_ok=True)
+            shutil.copy(manifest_path, os.path.join(STATE_DIR, "restored-from.json"))
         except OSError as exc:
             log(f"[restore] could not pin manifest: {exc}")
         time.sleep(SETTLE_SECONDS)
@@ -1711,7 +2194,12 @@ def restore(dry: bool = False) -> int:
         for rec in panes
         if rec.get("agent") == "codex" and rec.get("session_id")
     }
-    codex_state = load_codex_state_threads(codex_ids) if codex_ids else {}
+    codex_state: dict[str, dict] = {}
+    if codex_ids:
+        for home in {rec.get("codex_home") or CODEX_HOME for rec in panes}:
+            codex_state.update(load_codex_state_threads(codex_ids, home))
+
+    briefs = load_arche_briefs() if effective_mode == "sleep" else {}
 
     live_panes = tmux_panes()
     by_primary: dict[str, dict] = {}
@@ -1727,6 +2215,7 @@ def restore(dry: bool = False) -> int:
     shell_deadline = time.monotonic() + SHELL_WAIT_SECONDS
     resumed = {agent: 0 for agent in AGENTS}
     fresh = {agent: 0 for agent in AGENTS}
+    rescued = 0
     skipped = 0
     missing = 0  # recorded panes with no home in the restored layout
     watch_targets: list[str] = []  # Claude panes we resumed; only they get the menu
@@ -1739,6 +2228,9 @@ def restore(dry: bool = False) -> int:
             continue
 
         primary = f"{record['session']}:{record['window_index']}.{record['pane_index']}"
+        if only_targets and primary not in only_targets and record.get("pane_id") not in only_targets:
+            continue
+
         pane = by_primary.get(primary) or by_name.get(
             (record["session"], record["window_name"], record["pane_index"])
         )
@@ -1777,35 +2269,112 @@ def restore(dry: bool = False) -> int:
         session_id = record.get("session_id")
         cwd = record.get("cwd") or current_path
         transcript = transcript_for(record, agent, session_id, codex_state=codex_state)
-        command = restore_command_for(record, agent, session_id, bool(transcript))
+        has_transcript = bool(transcript)
+        rescue_path = (
+            record.get("rescue_path") or find_rescue_file(session_id)
+            if not has_transcript
+            else None
+        )
+
+        if effective_mode == "sleep":
+            if (
+                pane.get("agent_state") == "asleep"
+                and (pane.get("agent_session_id") or "") == (session_id or "")
+            ):
+                skipped += 1
+                continue
+            command = sleep_command_for(
+                record, agent, session_id, has_transcript, current_path, rescue_path
+            )
+            brief = briefs.get(f"{agent}:{session_id}") if session_id else None
+            if has_transcript:
+                resumed[agent] += 1
+            else:
+                rescued += 1
+
+            if dry:
+                tag = agent
+                if agent == "claude" and record.get("config_dir"):
+                    tag = f"claude({os.path.basename(record['config_dir'])})"
+                elif agent == "codex" and record.get("codex_home"):
+                    tag = f"codex({os.path.basename(record['codex_home'])})"
+                if has_transcript:
+                    action = f"sleep {tag} {session_id[:8]}"
+                elif rescue_path:
+                    action = f"RESCUE {tag} {os.path.basename(rescue_path)}"
+                else:
+                    action = f"MISSING {tag} {(session_id or '?')[:8]}"
+                label = (brief.get("name") if isinstance(brief, dict) else None) or record.get("title", "")
+                print(f"[dry-run] {target:<16} {action:<36} {label[:42]}")
+                continue
+
+            enriched = dict(record)
+            if transcript and not str(transcript).startswith("sqlite:"):
+                enriched["transcript_path"] = transcript
+            display_title = (brief.get("name") if isinstance(brief, dict) else None) or record.get("title")
+            set_pane_sleep_metadata(
+                target,
+                enriched,
+                rescue_path=rescue_path,
+                display_title=display_title,
+            )
+            card = format_sleep_card(enriched, brief, target, has_transcript, rescue_path)
+            stage_sleep_pane(target, pane["tty"], card, command)
+            continue
+
+        # Awake mode (opt-in): still guard missing transcripts with rescue file instead of launching blank agent.
+        if not has_transcript and rescue_path:
+            rescued += 1
+            if dry:
+                print(
+                    f"[dry-run] {target:<16} RESCUE {agent} {os.path.basename(rescue_path):<28} "
+                    f"{record.get('title', '')[:42]}"
+                )
+                continue
+            set_pane_sleep_metadata(target, record, rescue_path=rescue_path)
+            card = format_sleep_card(record, briefs.get(f"{agent}:{session_id}"), target, False, rescue_path)
+            stage_sleep_pane(target, pane["tty"], card, f"less {shlex.quote(rescue_path)}")
+            continue
+
+        command = restore_command_for(record, agent, session_id, has_transcript)
         if current_path != cwd:
             command = f"cd {shlex.quote(cwd)} && {command}"
 
-        bucket = resumed if transcript else fresh
+        bucket = resumed if has_transcript else fresh
         bucket[agent] += 1
 
         if dry:
             tag = agent
             if agent == "claude" and record.get("config_dir"):
                 tag = f"claude({os.path.basename(record['config_dir'])})"
-            action = f"resume {tag} {session_id[:8]}" if transcript else f"fresh {tag}"
+            action = f"resume {tag} {session_id[:8]}" if has_transcript else f"fresh {tag}"
             print(f"[dry-run] {target:<16} {action:<32} {record.get('title', '')[:42]}")
             continue
 
-        subprocess.run([TMUX, "send-keys", "-t", target, "--", command, "Enter"])
-        if agent == "claude" and transcript:
+        clear_pane_sleep_metadata(target)
+        subprocess.run(tmux_cmd("send-keys", "-t", target, "--", command, "Enter"))
+        if agent == "claude" and has_transcript:
             watch_targets.append(target)
         time.sleep(STAGGER_SECONDS)
 
     resumed_total = sum(resumed.values())
     fresh_total = sum(fresh.values())
-    verb = "would launch" if dry else "launched"
-    summary = (
-        f"[restore] {verb} {resumed_total + fresh_total} "
-        f"({resumed_total} resumed: {resumed['claude']} Claude, "
-        f"{resumed['codex']} Codex, {resumed['agy']} agy; {fresh_total} fresh), "
-        f"skipped {skipped} (already running), {missing} not found"
-    )
+    if effective_mode == "sleep":
+        verb = "would stage asleep" if dry else "staged asleep"
+        summary = (
+            f"[restore:sleep] {verb} {resumed_total + rescued} "
+            f"({resumed_total} resumable: {resumed['claude']} Claude, "
+            f"{resumed['codex']} Codex, {resumed['agy']} agy; {rescued} rescue/missing), "
+            f"skipped {skipped} (already running), {missing} not found"
+        )
+    else:
+        verb = "would launch" if dry else "launched"
+        summary = (
+            f"[restore:awake] {verb} {resumed_total + fresh_total} "
+            f"({resumed_total} resumed: {resumed['claude']} Claude, "
+            f"{resumed['codex']} Codex, {resumed['agy']} agy; {fresh_total} fresh, "
+            f"{rescued} rescue-guarded), skipped {skipped} (already running), {missing} not found"
+        )
     if dry:
         print(summary)
     else:
@@ -1819,7 +2388,7 @@ def restore(dry: bool = False) -> int:
             "claude-sessions.py restore"
         )
         print(warn) if dry else log(warn)
-    if not dry and watch_targets and RESUME_CHOICE != "off":
+    if not dry and effective_mode == "awake" and watch_targets and RESUME_CHOICE != "off":
         answered = answer_resume_prompts(watch_targets, RESUME_CHOICE)
         if answered:
             log(
@@ -1827,6 +2396,64 @@ def restore(dry: bool = False) -> int:
                 f"on {len(answered)} Claude panes"
             )
     return 0
+
+
+def wake_cmd(targets: list[str]) -> int:
+    """Wake one or more asleep panes by executing their saved resume command."""
+    if not targets:
+        print("usage: claude-sessions.py wake <session:win.pane|%pane_id> [...]")
+        return 2
+    panes = tmux_panes()
+    by_addr = {
+        f"{p['session']}:{p['window_index']}.{p['pane_index']}": p for p in panes
+    }
+    by_id = {p["pane_id"]: p for p in panes}
+    agent_ttys = live_agent_ttys(all_procs())
+
+    woken = 0
+    for raw in targets:
+        pane = by_addr.get(raw) or by_id.get(raw)
+        if pane is None:
+            log(f"[wake] pane not found: {raw}")
+            continue
+        target = f"{pane['session']}:{pane['window_index']}.{pane['pane_index']}"
+        if norm_tty(pane["tty"]) in agent_ttys:
+            log(f"[wake] already running: {target}")
+            continue
+        if pane.get("agent_state") != "asleep":
+            log(f"[wake] pane is not marked asleep: {target}")
+            continue
+        agent = pane.get("agent_kind") or ""
+        sid = pane.get("agent_session_id") or None
+        record = {
+            "agent": agent,
+            "session_id": sid,
+            "cwd": pane.get("agent_cwd") or pane["cwd"],
+            "config_dir": pane.get("agent_config_dir") or None,
+            "codex_home": pane.get("agent_codex_home") or None,
+            "transcript_path": pane.get("agent_transcript_path") or None,
+        }
+        transcript = transcript_for(record, agent, sid)
+        if not transcript:
+            rescue = pane.get("agent_rescue_path") or find_rescue_file(sid)
+            log(
+                f"[wake] REFUSED blank launch for {target} ({agent} {sid}): "
+                f"transcript missing on disk (rescue={rescue or 'none'})"
+            )
+            continue
+        cmd = restore_command_for(record, agent, sid, True)
+        if record["cwd"] and pane["cwd"] != record["cwd"]:
+            cmd = f"cd {shlex.quote(record['cwd'])} && {cmd}"
+        clear_pane_sleep_metadata(target)
+        # Clear any staged input line cleanly, then launch exact resume command.
+        subprocess.run(tmux_cmd("send-keys", "-t", target, "C-u"))
+        time.sleep(0.04)
+        subprocess.run(tmux_cmd("send-keys", "-t", target, "-l", "--", cmd))
+        subprocess.run(tmux_cmd("send-keys", "-t", target, "Enter"))
+        log(f"[wake] launched {agent} {sid[:8]} in {target}")
+        woken += 1
+        time.sleep(STAGGER_SECONDS)
+    return 0 if woken or not targets else 1
 
 
 # --------------------------------------------------------------------------- #
@@ -1838,20 +2465,24 @@ def list_live() -> int:
         session_id = record["session_id"] or "?" * 8
         location = f"{record['session']}:{record['window_index']}.{record['pane_index']}"
         agent_label = record["agent"]
-        if record.get("config_dir"):
+        if record.get("config_dir") or record.get("codex_home"):
             agent_label = f"{agent_label}*"
+        if record.get("state") == "asleep":
+            agent_label = f"{agent_label}/z"
         print(
-            f"  {agent_label:<8} {record['method']:<12} {session_id[:8]}  "
+            f"  {agent_label:<10} {record['method']:<12} {session_id[:8]}  "
             f"{location:<10} {record['window_name'][:14]:<14} {record['title'][:40]}"
         )
     resolved = sum(1 for record in records if record["session_id"])
+    asleep = sum(1 for record in records if record.get("state") == "asleep")
     counts = {a: sum(1 for r in records if r["agent"] == a) for a in AGENTS}
     res_counts = {
         a: sum(1 for r in records if r["agent"] == a and r["session_id"])
         for a in AGENTS
     }
+    state_note = f", {len(records) - asleep} awake / {asleep} asleep" if asleep else ""
     print(
-        f"  -> {resolved}/{len(records)} resolved "
+        f"  -> {resolved}/{len(records)} resolved{state_note} "
         f"({res_counts['claude']}/{counts['claude']} Claude, "
         f"{res_counts['codex']}/{counts['codex']} Codex, "
         f"{res_counts['agy']}/{counts['agy']} agy)"
@@ -1877,7 +2508,7 @@ def status_cmd(argv: list[str]) -> int:
         if arg == "--max-age-minutes":
             max_age_min = float(next(it, max_age_min))
 
-    tmux_alive = bool(run([TMUX, "list-sessions"]).strip())
+    tmux_alive = bool(run(tmux_cmd("list-sessions")).strip())
     issues: list[str] = []
     now = time.time()
 
@@ -2027,7 +2658,21 @@ def main() -> int:
     if command == "snapshot":
         return snapshot()
     if command == "restore":
-        return restore(dry="--dry-run" in sys.argv)
+        dry = "--dry-run" in sys.argv
+        mode = None
+        only_targets: set[str] | None = None
+        it = iter(sys.argv[2:])
+        for arg in it:
+            if arg == "--mode":
+                mode = next(it, None)
+            elif arg.startswith("--mode="):
+                mode = arg.split("=", 1)[1]
+            elif arg == "--only":
+                raw_only = next(it, "")
+                only_targets = {t.strip() for t in raw_only.split(",") if t.strip()}
+        return restore(dry=dry, mode=mode, only_targets=only_targets)
+    if command == "wake":
+        return wake_cmd(sys.argv[2:])
     if command == "list":
         return list_live()
     if command == "status":
@@ -2039,7 +2684,8 @@ def main() -> int:
     print(__doc__)
     print(
         f"usage: {os.path.basename(sys.argv[0])} "
-        "{snapshot|restore [--dry-run]|list|status [--max-age-minutes N]|codex-hook|"
+        "{snapshot|restore [--dry-run] [--mode sleep|awake] [--only a,b]|wake <target>...|"
+        "list|status [--max-age-minutes N]|codex-hook|"
         "answer-prompts [--choice summary|full] [--timeout N] [--targets a,b]}"
     )
     return 2

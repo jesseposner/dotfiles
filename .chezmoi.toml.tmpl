@@ -2,5 +2,5 @@
     email = {{ promptString "Git email" | quote }}
     name = {{ promptString "Git name" | quote }}
 {{- if eq .chezmoi.os "darwin" }}
-    signingkey = {{ promptString "GPG signing key ID" | quote }}
+    signingkey = {{ promptString "SSH git signing public key path (e.g. ~/.ssh/id_git_signing_p521.pub)" | quote }}
 {{- end }}

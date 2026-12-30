@@ -1,5 +1,8 @@
 export EDITOR=nvim
 export PATH="$HOME/.local/bin:$PATH"
+export SSH_AUTH_SOCK="$HOME/.ssh/agent.sock"
+export SSH_ASKPASS="$HOME/.local/bin/ssh-touchid-askpass"
+export SSH_ASKPASS_REQUIRE="prefer"
 
 # Starship prompt
 command -v starship >/dev/null && eval "$(starship init zsh)"

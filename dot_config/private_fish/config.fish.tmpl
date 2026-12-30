@@ -3,6 +3,13 @@ set -g fish_greeting
 
 # Default editor
 set -gx EDITOR nvim
+{{- if eq .chezmoi.os "darwin" }}
+
+# Homebrew OpenSSH 10.7p2 persistent agent (8h TTL) + Secure Enclave Touch ID askpass
+set -gx SSH_AUTH_SOCK "$HOME/.ssh/agent.sock"
+set -gx SSH_ASKPASS "$HOME/.local/bin/ssh-touchid-askpass"
+set -gx SSH_ASKPASS_REQUIRE prefer
+{{- end }}
 
 # GPG signing (for git commits; interactive shells only)
 if status --is-interactive
@@ -15,43 +22,36 @@ fish_vi_key_bindings
 # Disable blinking cursor
 set fish_cursor_unknown block
 
-# Homebrew (macOS only)
+# Homebrew (macOS only; runs before user toolchains so user bins take precedence)
 if test -x /opt/homebrew/bin/brew
-    eval (/opt/homebrew/bin/brew shellenv)
+    eval (/opt/homebrew/bin/brew shellenv fish)
 end
 
-# PATH
-fish_add_path $HOME/.local/bin
-
-# Volta (if installed)
-if test -d "$HOME/.volta/bin"
-    fish_add_path "$HOME/.volta/bin"
-    set -gx VOLTA_HOME "$HOME/.volta"
-end
-
-# rbenv (if installed)
-if command -q rbenv
-    status --is-interactive; and source (rbenv init -|psub)
-end
-
-# pnpm
+# User toolchains & local bins (higher precedence than Homebrew; process-local PATH)
+set -gx VOLTA_HOME "$HOME/.volta"
 {{- if eq .chezmoi.os "darwin" }}
 set -gx PNPM_HOME "$HOME/Library/pnpm"
 {{- else }}
 set -gx PNPM_HOME "$HOME/.local/share/pnpm"
 {{- end }}
-if test -d "$PNPM_HOME"
-    fish_add_path "$PNPM_HOME"
-end
+fish_add_path --global --path --move \
+    "$HOME/.local/bin" \
+    "$HOME/.cargo/bin" \
+    "$HOME/.volta/bin" \
+    "$PNPM_HOME" \
+    "$HOME/.grok/bin" \
+    "$HOME/.rbenv/shims"
 
-# grok CLI (if installed)
-if test -d "$HOME/.grok/bin"
-    fish_add_path "$HOME/.grok/bin"
+# Lazy-load rbenv (avoids ~25-220ms startup cost while keeping shims on PATH)
+if command -q rbenv
+    function rbenv --description "Lazy-load rbenv on first invocation"
+        functions -e rbenv
+        command rbenv init - fish | source
+        rbenv $argv
+    end
 end
 
 {{- if eq .chezmoi.os "darwin" }}
-# OrbStack (macOS only)
-source ~/.orbstack/shell/init2.fish 2>/dev/null || :
 
 # Attach to remote EC2 gc-dev tmux in a dedicated Ghostty tab (auto-starts EC2 if stopped, auto-reconnects on SSH drop)
 function gc --description "Attach to remote EC2 gc-dev tmux session"
