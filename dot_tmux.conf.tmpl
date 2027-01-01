@@ -53,6 +53,9 @@ set -g @plugin 'tmux-plugins/tmux-continuum'
 # Disabled: Arche Planned Restore owns post-reboot restores (reads the saved snapshot
 # off disk before tmux starts so you choose Wake / Sleep / Put Away / Done first).
 set -g @continuum-restore 'off'
+# com.jesse.tmux-save does the saving every 15 minutes. With two savers, both can write in
+# the same second, and the second one deletes the file as a duplicate of itself.
+set -g @continuum-save-interval '0'
 {{- if eq .chezmoi.os "darwin" }}
 # Default `ps` strategy runs `ps -ao ppid,args` once per pane (~11s/pane at
 # 100+ panes on macOS -> >20m saves that truncate mid-write). `pgrep` is ~100x faster.
