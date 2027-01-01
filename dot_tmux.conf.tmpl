@@ -25,7 +25,8 @@ set -g focus-events on
 {{- if eq .chezmoi.os "darwin" }}
 set-environment -g SSH_AUTH_SOCK "$HOME/.ssh/agent.sock"
 set-environment -g SSH_ASKPASS "$HOME/.local/bin/ssh-touchid-askpass"
-set-environment -g SSH_ASKPASS_REQUIRE "prefer"
+# "prefer" does nothing on macOS, which has no DISPLAY. Without the helper, ssh should ask by itself.
+if-shell '[ -x "$HOME/.local/bin/ssh-touchid-askpass" ]' 'set-environment -g SSH_ASKPASS_REQUIRE force'
 {{- end }}
 
 # Vi copy mode

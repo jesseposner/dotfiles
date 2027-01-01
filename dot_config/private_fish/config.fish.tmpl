@@ -8,7 +8,8 @@ set -gx EDITOR nvim
 # Homebrew OpenSSH 10.7p2 persistent agent (8h TTL) + Secure Enclave Touch ID askpass
 set -gx SSH_AUTH_SOCK "$HOME/.ssh/agent.sock"
 set -gx SSH_ASKPASS "$HOME/.local/bin/ssh-touchid-askpass"
-set -gx SSH_ASKPASS_REQUIRE prefer
+# "prefer" does nothing on macOS, which has no DISPLAY. Without the helper, ssh should ask by itself.
+test -x "$SSH_ASKPASS"; and set -gx SSH_ASKPASS_REQUIRE force
 {{- end }}
 
 # GPG signing (for git commits; interactive shells only)

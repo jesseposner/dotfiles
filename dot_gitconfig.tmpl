@@ -10,7 +10,12 @@
 	editor = nvim
 	pager = delta
 {{- if eq .chezmoi.os "darwin" }}
+{{- /* git-ssh comes from the homelab repo. Until a new Mac has that, plain ssh has to fetch it. */}}
+{{- if stat (joinPath .chezmoi.homeDir ".local/bin/git-ssh") }}
+	sshCommand = {{ .chezmoi.homeDir }}/.local/bin/git-ssh
+{{- else }}
 	sshCommand = /opt/homebrew/bin/ssh
+{{- end }}
 {{- end }}
 [gpg]
 	format = ssh
