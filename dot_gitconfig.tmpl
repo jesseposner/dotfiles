@@ -16,6 +16,9 @@
 {{- else }}
 	sshCommand = /opt/homebrew/bin/ssh
 {{- end }}
+{{- if stat (joinPath .chezmoi.homeDir ".config/git/hooks") }}
+	hooksPath = ~/.config/git/hooks
+{{- end }}
 {{- end }}
 [gpg]
 	format = ssh
