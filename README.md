@@ -11,6 +11,7 @@ macOS dotfiles managed with [chezmoi](https://www.chezmoi.io/).
 - **Starship** — cross-shell prompt (fish, bash, zsh) with shell name indicator
 - **Git** — GPG-signed commits, delta syntax-highlighted diffs, histogram algorithm
 - **Bash / Zsh** — minimal configs with Starship and `EDITOR=nvim`
+- **Global Agent Instructions** — portable `~/.agents/GLOBAL_INSTRUCTIONS.md` (symlinkable across Claude Code, Codex, Gemini/Antigravity, OpenCode, etc.) with an automatic `~/.agents/LOCAL_INSTRUCTIONS.md` overlay hook for machine-specific tools and preferences
 - **mdpdf** — custom markdown-to-PDF converter with Splendor editorial theme
 
 ## Install

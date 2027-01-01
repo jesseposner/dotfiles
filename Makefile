@@ -41,7 +41,7 @@ mdpdf:
 all: brew font terminal tpm rust shell nvim mdpdf
 	@echo "Done. Open Ghostty and run: tmux, then prefix+I to install tmux plugins."
 
-# Core tools for Ubuntu/Debian Linux (e.g., EC2 gc-dev)
+# Core tools for Ubuntu/Debian Linux
 linux-apt:
 	sudo apt-get update
 	sudo apt-get install -y --no-install-recommends \

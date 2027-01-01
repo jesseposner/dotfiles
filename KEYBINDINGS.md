@@ -60,8 +60,8 @@ Vi-mode everywhere. Leader key is `,` in Neovim, prefix is `Ctrl-a` in tmux.
 | `C-a S` | Save everything now, including which agent conversation is in each pane |
 
 Sessions auto-save every 15 minutes. Nothing comes back by itself after a reboot:
-on the Mac, open Arche before starting tmux and choose what to bring back. Elsewhere,
-`C-a C-r` restores the panes with their agents asleep, and Enter wakes one. See
+if you use Arche on macOS, open it before starting tmux to choose what to bring back;
+otherwise, `C-a C-r` restores the panes with their agents asleep, and Enter wakes one. See
 `~/.config/tmux/claude-sessions.README.md`.
 
 ### Agents (Arche)

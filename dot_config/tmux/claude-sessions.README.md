@@ -14,7 +14,7 @@ backward compatibility, while manifests now cover Claude Code (both default
 Nothing comes back by itself (`@continuum-restore 'off'`), so a reboot never
 starts dozens of agents at once.
 
-- **With Arche (the Mac):** open `~/src/arche/app/build/Arche.app` before
+- **With Arche (optional macOS UI):** open `~/src/arche/app/build/Arche.app` before
   starting tmux. It shows the last save, lets you choose what to wake, keep
   asleep or put away, and builds it when you press **Bring to life**.
 - **Without Arche:** run `tmux`, then press `prefix + C-r`. Resurrect rebuilds
@@ -49,7 +49,7 @@ Note: tmux does not auto-start at login unless `@continuum-boot 'on'` is set
   `claude-sessions/latest.json` plus timestamped history (everything newer
   than 7 days is kept, floor of 30 — the manifest that matters is the one
   written just before a disaster, and the loss may not be noticed for days).
-- On macOS, a 15-minute LaunchAgent (`com.jesse.tmux-save`, running
+- On macOS, a 15-minute LaunchAgent (e.g. `com.local.tmux-save`, running
   `~/.config/tmux/tmux-periodic-save.sh`) triggers `resurrect/scripts/save.sh
   quiet` directly whenever tmux is running, independent of `status-right`
   theme reloads or `tmux-continuum`'s client-count heuristics. It explicitly
@@ -175,7 +175,7 @@ In `~/.tmux.conf`:
 - `prefix + S` -> full manual resurrect save; the post-save hook snapshots
   agent ids in lockstep with that exact layout
 
-In `~/Library/LaunchAgents/com.jesse.tmux-save.plist` (macOS):
+In your macOS LaunchAgent (e.g. `~/Library/LaunchAgents/com.local.tmux-save.plist`):
 
 - Runs `~/.config/tmux/tmux-periodic-save.sh` every 15 minutes (900s) whenever
   the tmux server is running.

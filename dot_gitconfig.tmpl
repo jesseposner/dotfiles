@@ -1,31 +1,38 @@
 [user]
 	email = {{ .email | quote }}
 	name = {{ .name | quote }}
-{{- if eq .chezmoi.os "darwin" }}
+{{- if .signingkey }}
 	signingkey = {{ .signingkey | quote }}
-{{- else }}
-	signingkey = {{ .chezmoi.homeDir }}/.ssh/gc-dev-github-sign.pub
 {{- end }}
 [core]
 	editor = nvim
 	pager = delta
 {{- if eq .chezmoi.os "darwin" }}
-{{- /* git-ssh comes from the homelab repo. Until a new Mac has that, plain ssh has to fetch it. */}}
 {{- if stat (joinPath .chezmoi.homeDir ".local/bin/git-ssh") }}
 	sshCommand = {{ .chezmoi.homeDir }}/.local/bin/git-ssh
-{{- else }}
+{{- else if stat "/opt/homebrew/bin/ssh" }}
 	sshCommand = /opt/homebrew/bin/ssh
 {{- end }}
 {{- if stat (joinPath .chezmoi.homeDir ".config/git/hooks") }}
 	hooksPath = ~/.config/git/hooks
 {{- end }}
 {{- end }}
+{{- if .signingkey }}
 [gpg]
 	format = ssh
 {{- if eq .chezmoi.os "darwin" }}
+{{- $hasSignProgram := stat (joinPath .chezmoi.homeDir ".local/bin/git-ssh-sign") }}
+{{- $hasAllowedSigners := stat (joinPath .chezmoi.homeDir ".ssh/allowed_signers") }}
+{{- if or $hasSignProgram $hasAllowedSigners }}
 [gpg "ssh"]
+{{- if $hasSignProgram }}
 	program = {{ .chezmoi.homeDir }}/.local/bin/git-ssh-sign
+{{- end }}
+{{- if $hasAllowedSigners }}
 	allowedSignersFile = ~/.ssh/allowed_signers
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 [init]
 	defaultBranch = main
@@ -40,10 +47,12 @@
 	navigate = true
 	syntax-theme = TwoDark
 	line-numbers = true
+{{- if .signingkey }}
 [commit]
 	gpgsign = true
 [tag]
 	gpgSign = true
+{{- end }}
 [filter "lfs"]
 	smudge = git-lfs smudge -- %f
 	process = git-lfs filter-process

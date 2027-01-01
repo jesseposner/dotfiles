@@ -25,10 +25,9 @@ set -g escape-time 0
 set -g history-limit 50000
 set -g focus-events on
 {{- if eq .chezmoi.os "darwin" }}
-set-environment -g SSH_AUTH_SOCK "$HOME/.ssh/agent.sock"
-set-environment -g SSH_ASKPASS "$HOME/.local/bin/ssh-touchid-askpass"
+if-shell '[ -S "$HOME/.ssh/agent.sock" ]' 'set-environment -g SSH_AUTH_SOCK "$HOME/.ssh/agent.sock"'
 # "prefer" does nothing on macOS, which has no DISPLAY. Without the helper, ssh should ask by itself.
-if-shell '[ -x "$HOME/.local/bin/ssh-touchid-askpass" ]' 'set-environment -g SSH_ASKPASS_REQUIRE force'
+if-shell '[ -x "$HOME/.local/bin/ssh-touchid-askpass" ]' 'set-environment -g SSH_ASKPASS "$HOME/.local/bin/ssh-touchid-askpass" ; set-environment -g SSH_ASKPASS_REQUIRE force'
 {{- end }}
 
 # Vi copy mode
@@ -56,8 +55,8 @@ set -g @plugin 'tmux-plugins/tmux-continuum'
 # Disabled: Arche Planned Restore owns post-reboot restores (reads the saved snapshot
 # off disk before tmux starts so you choose Wake / Sleep / Put Away / Done first).
 set -g @continuum-restore 'off'
-# com.jesse.tmux-save does the saving every 15 minutes. With two savers, both can write in
-# the same second, and the second one deletes the file as a duplicate of itself.
+# An external 15-minute LaunchAgent/timer drives saves (see claude-sessions.README.md).
+# With two savers, both can write in the same second and the second deletes the file as a duplicate.
 set -g @continuum-save-interval '0'
 {{- if eq .chezmoi.os "darwin" }}
 # Default `ps` strategy runs `ps -ao ppid,args` once per pane (~11s/pane at
