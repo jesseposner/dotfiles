@@ -44,3 +44,5 @@ scrollback-limit = 10000000
 
 # Keybindings
 keybind = shift+enter=text:\x1b\x0d
+# Send raw ESC for Ctrl+[ even under Kitty/modifyOtherKeys (fixes agy Vim mode dropping ctrl+[)
+keybind = ctrl+bracket_left=text:\x1b

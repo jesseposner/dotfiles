@@ -12,6 +12,8 @@ set -g default-terminal "tmux-256color"
 set -as terminal-overrides ",alacritty:RGB,ghostty:RGB,xterm-ghostty:RGB"
 set -s extended-keys on
 set -as terminal-features 'xterm*:extkeys'
+# Collapse extended Ctrl+[ (\e[27;5;91~) to raw ESC so TUIs like agy Vim mode don't drop it
+bind -n C-[ send-keys -H 1b
 
 # Clipboard over SSH (OSC 52 -> local Ghostty clipboard)
 set -g set-clipboard on
