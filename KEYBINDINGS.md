@@ -57,12 +57,27 @@ Vi-mode everywhere. Leader key is `,` in Neovim, prefix is `Ctrl-a` in tmux.
 | `C-a (` / `C-a )` | Previous / next session |
 | `C-a C-s` | Save session (resurrect) |
 | `C-a C-r` | Restore session (resurrect) |
-| `C-a S` | Snapshot Claude Code session ids now |
+| `C-a S` | Save everything now, including which agent conversation is in each pane |
 
-Sessions auto-save every 15 minutes via continuum. Each save also snapshots the
-exact Claude Code session id of every pane; on restore (and on boot) those panes
-are re-resumed to their conversations automatically. See
+Sessions auto-save every 15 minutes. Nothing comes back by itself after a reboot:
+on the Mac, open Arche before starting tmux and choose what to bring back. Elsewhere,
+`C-a C-r` restores the panes with their agents asleep, and Enter wakes one. See
 `~/.config/tmux/claude-sessions.README.md`.
+
+### Agents (Arche)
+
+Only on machines with `~/src/arche`.
+
+| Key | Action |
+|-----|--------|
+| `C-a a` | Go to the next agent that's waiting for you or finished |
+| `C-a b` | What is this pane? Its brief, in a pop-up |
+| `C-a h` | Search every past conversation |
+| `C-a Tab` | Find a window by its name or pane labels |
+| `C-a H` | Open the Arche manual |
+
+A yellow `!` on a tab means an agent in it is waiting for you. A green dot means one
+finished and you haven't looked yet.
 
 ---
 

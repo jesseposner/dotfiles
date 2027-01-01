@@ -11,28 +11,26 @@ backward compatibility, while manifests now cover Claude Code (both default
 
 ## Recovery after a reboot
 
-The happy path is one command:
+Nothing comes back by itself (`@continuum-restore 'off'`), so a reboot never
+starts dozens of agents at once.
 
-1. Open the terminal.
-2. Run `tmux`.
-
-Starting the tmux server triggers continuum, which rebuilds the
-window/pane/layout/cwd tree. The post-restore hook then resumes every Claude,
-Codex, and `agy` pane to its exact conversation, launching them 0.4 seconds
-apart. Done.
+- **With Arche (the Mac):** open `~/src/arche/app/build/Arche.app` before
+  starting tmux. It shows the last save, lets you choose what to wake, keep
+  asleep or put away, and builds it when you press **Bring to life**.
+- **Without Arche:** run `tmux`, then press `prefix + C-r`. Resurrect rebuilds
+  the window/pane/layout/cwd tree, and the post-restore hook puts each agent's
+  conversation back in its pane, asleep. Press Enter in a pane to wake it.
 
 **Verify it worked:** `python3 ~/.config/tmux/claude-sessions.py status` or
 `tail -20 ~/.config/tmux/claude-sessions/hook.log` — look for a recent
 timestamped line like
-`[restore] launched N (R resumed: C Claude, D Codex, A agy; F fresh)`.
+`[restore:sleep] staged asleep N (R resumable: C Claude, D Codex, A agy; ...)`.
 
 **Fallbacks, in escalating order:**
 
 - Layout came back but agent panes are bare shells (hook did not fire) -> run
   it by hand:
-  `python3 ~/.config/tmux/claude-sessions.py restore`
-- Nothing restored at all (blank tmux) -> trigger resurrect manually with
-  `prefix + C-r`; that rebuilds the layout *and* fires the resume hook.
+  `python3 ~/.config/tmux/claude-sessions.py restore --mode sleep`
 - Total fallback -> inspect the plain-JSON manifest, which records each pane's
   agent, session/conversation id, `config_dir` (when non-default), title, and
   cwd:

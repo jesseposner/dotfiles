@@ -16,5 +16,30 @@
         ]
       }
     ]
+{{- /* Written by engine/agent_hooks.py in Arche. Keep them the same, or Codex asks to trust them again. */ -}}
+{{- if stat (joinPath .chezmoi.homeDir "src/arche/engine/agent_marks.py") }},
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -IS {{ .chezmoi.homeDir }}/src/arche/engine/agent_marks.py working >/dev/null 2>&1 || true",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -IS {{ .chezmoi.homeDir }}/src/arche/engine/agent_marks.py done >/dev/null 2>&1 || true",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+{{- end }}
   }
 }
