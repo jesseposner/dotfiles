@@ -71,6 +71,7 @@ Only on machines with `~/src/arche`.
 | Key | Action |
 |-----|--------|
 | `C-a a` | Go to the next agent that's waiting for you or finished |
+| `C-a A` | Menu of all of them |
 | `C-a b` | What is this pane? Its brief, in a pop-up |
 | `C-a h` | Search every past conversation |
 | `C-a Tab` | Find a window by its name or pane labels |
