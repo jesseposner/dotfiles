@@ -17,6 +17,8 @@ cursor-color = 528bff
 window-padding-x = 12
 window-padding-y = 10
 macos-titlebar-style = transparent
+macos-non-native-fullscreen = padded-notch
+fullscreen = non-native-padded-notch
 window-save-state = never
 
 # Contrast safety net
