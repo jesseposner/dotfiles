@@ -16,10 +16,6 @@ font:
 terminal:
 	brew install --cask ghostty
 
-# Tmux Plugin Manager
-tpm:
-	git clone https://github.com/tmux-plugins/tpm ~/.tmux/plugins/tpm
-
 # Rust
 rust:
 	curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -31,15 +27,15 @@ shell:
 
 # Install Neovim plugins and LSP servers
 nvim:
-	nvim --headless "+Lazy install" +qa
+	nvim --headless "+Lazy! sync" +qa
 
 # Markdown to PDF tool (puppeteer + marked)
 mdpdf:
 	cd ~/.local/share/mdpdf && npm install
 
 # Everything for a fresh macOS machine
-all: brew font terminal tpm rust shell nvim mdpdf
-	@echo "Done. Open Ghostty and run: tmux, then prefix+I to install tmux plugins."
+all: brew font terminal rust shell nvim mdpdf
+	@echo "Done. tmux-resurrect is installed automatically by chezmoi apply."
 
 # Core tools for Ubuntu/Debian Linux
 linux-apt:
@@ -52,7 +48,7 @@ linux-shell:
 	grep -qxF /usr/bin/fish /etc/shells || echo /usr/bin/fish | sudo tee -a /etc/shells
 	sudo chsh -s /usr/bin/fish "$$USER"
 
-linux: linux-apt tpm linux-shell nvim
-	@echo "Done. Run prefix+I inside tmux or ~/.tmux/plugins/tpm/bin/install_plugins."
+linux: linux-apt linux-shell nvim
+	@echo "Done. tmux-resurrect is installed automatically by chezmoi apply."
 
-.PHONY: brew font terminal tpm rust shell nvim mdpdf all linux-apt linux-shell linux
+.PHONY: brew font terminal rust shell nvim mdpdf all linux-apt linux-shell linux

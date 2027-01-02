@@ -11,13 +11,23 @@ opt.cmdheight = 1
 -- Clipboard
 opt.clipboard = "unnamedplus"
 
+-- Auto-reload files changed externally (e.g. by agents running in sibling tmux panes)
+opt.autoread = true
+vim.api.nvim_create_autocmd({ "FocusGained", "TermLeave", "BufEnter", "CursorHold" }, {
+  callback = function()
+    if vim.bo.buftype == "" then
+      vim.cmd("silent! checktime")
+    end
+  end,
+})
+
 -- No swap/backup, but enable persistent undo
 opt.swapfile = false
 opt.backup = false
 opt.writebackup = false
 opt.undofile = true
 
--- Disable netrw (nvim-tree replaces it)
+-- Disable netrw (snacks.explorer + oil.nvim replace it)
 vim.g.loaded_netrw = 1
 vim.g.loaded_netrwPlugin = 1
 

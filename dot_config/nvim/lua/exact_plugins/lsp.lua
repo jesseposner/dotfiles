@@ -4,15 +4,15 @@ return {
     lazy = true, -- just provides lsp/ config files for vim.lsp.config
   },
   {
-    "williamboman/mason.nvim",
+    "mason-org/mason.nvim",
     cmd = "Mason",
     opts = {},
   },
   {
-    "williamboman/mason-lspconfig.nvim",
+    "mason-org/mason-lspconfig.nvim",
     event = { "BufReadPre", "BufNewFile" },
     dependencies = {
-      "williamboman/mason.nvim",
+      "mason-org/mason.nvim",
       "neovim/nvim-lspconfig",
     },
     config = function()
@@ -20,11 +20,12 @@ return {
         ensure_installed = {
           "gopls",
           "rust_analyzer",
-          "pyright",
+          "ty",
           "ruff",
           "ts_ls",
           "lua_ls",
         },
+        automatic_enable = false,
       })
 
       -- Set blink.cmp capabilities for all LSP servers
@@ -32,7 +33,7 @@ return {
         capabilities = require("blink.cmp").get_lsp_capabilities(),
       })
 
-      -- Disable ruff's hover in favor of pyright's
+      -- Disable ruff's hover in favor of ty's
       vim.lsp.config("ruff", {
         on_attach = function(client)
           client.server_capabilities.hoverProvider = false
@@ -50,7 +51,7 @@ return {
       })
 
       -- Enable all servers (nvim-lspconfig provides the default configs)
-      vim.lsp.enable({ "gopls", "rust_analyzer", "pyright", "ruff", "ts_ls", "lua_ls" })
+      vim.lsp.enable({ "gopls", "rust_analyzer", "ty", "ruff", "ts_ls", "lua_ls" })
 
       -- LSP keymaps on attach
       vim.api.nvim_create_autocmd("LspAttach", {
